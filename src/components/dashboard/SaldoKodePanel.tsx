@@ -11,12 +11,14 @@ import {
   HelpCircle,
   FileSpreadsheet,
   Sliders,
-  Calculator
+  Calculator,
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
 import { GasService } from '../../services/gasService';
 import { exportToPdf } from '../../services/pdfExport';
 import { SktSkmSettingsModal } from '../modals/SktSkmSettingsModal';
-import { formatTanggalIndo } from '../../utils/dateUtils';
+import { formatTanggalIndo, getTodayKey, getTanggalKey } from '../../utils/dateUtils';
 import { KalkulatorEstimasiStock } from './KalkulatorEstimasiStock';
 
 interface SaldoKodePanelProps {
@@ -49,11 +51,14 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
   const [filterProduksi, setFilterProduksi] = useState<'all' | 'SKT' | 'SKM' | 'Gabungan'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSnapshotMode, setIsSnapshotMode] = useState<boolean>(false);
-  const [snapshotDate, setSnapshotDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [snapshotDate, setSnapshotDate] = useState<string>(() => getTodayKey());
   const [hideZero, setHideZero] = useState<boolean>(true);
   const [isSktSkmModalOpen, setIsSktSkmModalOpen] = useState<boolean>(false);
   const [subTab, setSubTab] = useState<'saldo_list' | 'kalkulator'>('saldo_list');
   const [sktSkmVersion, setSktSkmVersion] = useState<number>(0);
+  // Verifikasi snapshot historis langsung dari sheet (on-demand khusus untuk tanggal lama di luar jendela 15 mutasi terakhir)
+  const [directSnapshotOverrides, setDirectSnapshotOverrides] = useState<Record<string, Record<string, number>>>({});
+  const [isVerifyingHistorical, setIsVerifyingHistorical] = useState<boolean>(false);
 
   // Listen to SKT/SKM config changes from anywhere in the app
   useEffect(() => {
@@ -81,44 +86,68 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
     return target ? [{ komoditas: target.komoditas, kodes: target.kodeList.map(i => i.nama) }] : [];
   }, [data, filterKomoditas]);
 
-  // Compute live or snapshot items
-  const flattenedItems = useMemo(() => {
+  // Compute live or snapshot items (selalu menghitung langsung dari data live + mutasi asli kartu stok)
+  const { flattenedItems, outOfWindowByKomoditas } = useMemo(() => {
     const list: FlattenedKode[] = [];
+    const outOfWindow: { komoditas: string; kodes: string[] }[] = [];
 
-    data.forEach((k, index) => {
+    data.forEach(k => {
       if (filterKomoditas !== 'all' && k.komoditas !== filterKomoditas) {
         return;
       }
 
       if (isSnapshotMode && snapshotDate) {
-        // Compute date snapshot via GasService
-        const snapshot = GasService.getSaldoPerTanggal(k.komoditas, snapshotDate);
+        // Hitung snapshot langsung dari data live 'k' tanpa cache basi & tanpa entri rekonsiliasi sintetis
+        const snapshot = GasService.getSaldoPerTanggal(k.komoditas, snapshotDate, k);
+        const overrideKey = `${k.komoditas}__${snapshotDate}`;
+        const directOverrides = directSnapshotOverrides[overrideKey];
+
+        if (snapshot.outOfWindowKodes && snapshot.outOfWindowKodes.length > 0) {
+          const remaining = directOverrides
+            ? snapshot.outOfWindowKodes.filter(kode => directOverrides[kode] === undefined)
+            : snapshot.outOfWindowKodes;
+          if (remaining.length > 0) {
+            outOfWindow.push({ komoditas: k.komoditas, kodes: remaining });
+          }
+        }
+
         snapshot.kodeList.forEach(item => {
+          const verifiedSaldo = directOverrides && directOverrides[item.nama] !== undefined
+            ? directOverrides[item.nama]
+            : item.saldo;
           list.push({
             komoditas: k.komoditas,
             satuan: k.satuan,
             nama: item.nama,
-            saldo: item.saldo,
+            saldo: verifiedSaldo,
+            saldoSKT: item.saldoSKT,
+            saldoSKM: item.saldoSKM,
+            kategoriProduksi: item.kategoriProduksi,
             tanggalTerakhir: snapshotDate
           });
         });
       } else {
         // Standard live running saldo
         k.kodeList.forEach(item => {
-          // Cari mutasi paling baru yang sesuai dengan kode ini
-          const matchedMutasi = (k.mutasiTerbaru || []).filter(m => m.kode === item.nama && m.tanggal);
+          // Cari mutasi ASLI kartu stok paling baru yang sesuai dengan kode ini (abaikan mutasi rekonsiliasi sintetis)
+          const matchedMutasi = (k.mutasiTerbaru || []).filter(
+            m => m.kode === item.nama && m.tanggal && !GasService.isSyntheticReconciliationMutasi(m)
+          );
           let latestMutasiDate: string | undefined = undefined;
-          if (matchedMutasi.length > 0) {
-            const sortedMutasi = [...matchedMutasi].sort((a, b) => new Date(b.tanggal || 0).getTime() - new Date(a.tanggal || 0).getTime());
-            latestMutasiDate = sortedMutasi[0]?.tanggal || undefined;
-          }
-
-          // Prioritaskan tanggal mutasi terbaru jika lebih baru atau sama dengan item.tanggalTerakhir
-          let computedDate: string | undefined = item.tanggalTerakhir || undefined;
-          if (latestMutasiDate) {
-            if (!computedDate || new Date(latestMutasiDate).getTime() >= new Date(computedDate).getTime()) {
-              computedDate = latestMutasiDate;
+          let latestMutasiKey = '';
+          matchedMutasi.forEach(m => {
+            const key = getTanggalKey(m.tanggal);
+            if (key && key > latestMutasiKey) {
+              latestMutasiKey = key;
+              latestMutasiDate = m.tanggal || undefined;
             }
+          });
+
+          // Prioritaskan tanggal mutasi asli terbaru jika lebih baru atau sama dengan item.tanggalTerakhir
+          let computedDate: string | undefined = item.tanggalTerakhir || undefined;
+          const computedKey = computedDate ? getTanggalKey(computedDate) : '';
+          if (latestMutasiDate && (!computedKey || latestMutasiKey >= computedKey)) {
+            computedDate = latestMutasiDate;
           }
 
           list.push({
@@ -135,8 +164,40 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
       }
     });
 
-    return list;
-  }, [data, filterKomoditas, isSnapshotMode, snapshotDate]);
+    return { flattenedItems: list, outOfWindowByKomoditas: outOfWindow };
+  }, [data, filterKomoditas, isSnapshotMode, snapshotDate, directSnapshotOverrides]);
+
+  const totalOutOfWindowCount = useMemo(
+    () => outOfWindowByKomoditas.reduce((sum, entry) => sum + entry.kodes.length, 0),
+    [outOfWindowByKomoditas]
+  );
+
+  const handleVerifyHistoricalFromSheet = async () => {
+    if (isVerifyingHistorical || outOfWindowByKomoditas.length === 0 || !snapshotDate) return;
+    setIsVerifyingHistorical(true);
+    try {
+      const updates: Record<string, Record<string, number>> = {};
+      for (const group of outOfWindowByKomoditas) {
+        const fetched = await GasService.fetchDirectSnapshotForKodes(
+          group.komoditas,
+          snapshotDate,
+          group.kodes
+        );
+        if (Object.keys(fetched).length > 0) {
+          const overrideKey = `${group.komoditas}__${snapshotDate}`;
+          updates[overrideKey] = {
+            ...(directSnapshotOverrides[overrideKey] || {}),
+            ...fetched
+          };
+        }
+      }
+      if (Object.keys(updates).length > 0) {
+        setDirectSnapshotOverrides(prev => ({ ...prev, ...updates }));
+      }
+    } finally {
+      setIsVerifyingHistorical(false);
+    }
+  };
 
   // Check if current view has SKT / SKM data breakdown active
   const hasProduksiBreakdown = useMemo(() => {
@@ -570,12 +631,33 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
         )}
 
         {isSnapshotMode && (
-          <p className="text-[10.5px] text-slate-500 mt-1.5 flex items-center gap-1">
-            <Clock className="w-3 h-3 text-blue-600 shrink-0" />
-            <span>
-              Saldo dihitung seolah-olah dicek pada <strong>{formatTanggalIndo(snapshotDate)}</strong> — mutasi setelah tanggal ini diabaikan untuk verifikasi data.
-            </span>
-          </p>
+          <div className="mt-1.5 space-y-1.5">
+            <p className="text-[10.5px] text-slate-500 flex items-center gap-1">
+              <Clock className="w-3 h-3 text-blue-600 shrink-0" />
+              <span>
+                Saldo dihitung seolah-olah dicek pada <strong>{formatTanggalIndo(snapshotDate)}</strong> — mutasi kartu stok setelah tanggal ini diabaikan untuk verifikasi data.
+              </span>
+            </p>
+            {totalOutOfWindowCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                <div className="flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>
+                    <strong>{totalOutOfWindowCount} kode</strong> memiliki riwayat mutasi lebih dari 15 baris setelah tanggal ini. Klik untuk verifikasi langsung dari Google Sheet sumber.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleVerifyHistoricalFromSheet}
+                  disabled={isVerifyingHistorical}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-60 transition-colors cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isVerifyingHistorical ? 'animate-spin' : ''}`} />
+                  <span>{isVerifyingHistorical ? 'Memverifikasi Sheet...' : 'Verifikasi Langsung dari Sheet'}</span>
+                </button>
+              </div>
+            )}
+          </div>
         )}
       </div>
 

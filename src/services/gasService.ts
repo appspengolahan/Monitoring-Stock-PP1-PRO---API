@@ -1518,6 +1518,7 @@ export class GasService {
               saldoSKT: matchedKode ? (matchedKode.saldoSKT || 0) : (dhpItem.jalur === 'SKT' ? val : 0),
               saldoSKM: matchedKode ? (matchedKode.saldoSKM || 0) : (dhpItem.jalur === 'SKM' ? val : 0),
               cek: true,
+              isSyntheticReconciliation: true,
               dhpMatch: {
                 matched: true,
                 dhpNetto: val,
@@ -1628,6 +1629,7 @@ export class GasService {
               saldoSKT: matchedKode ? (matchedKode.saldoSKT || 0) : 0,
               saldoSKM: matchedKode ? (matchedKode.saldoSKM || 0) : 0,
               cek: true,
+              isSyntheticReconciliation: true,
               setoranMatch: {
                 matched: true,
                 labelNetto: val,
@@ -1798,6 +1800,7 @@ export class GasService {
               keluar: 0,
               saldo: matchedKode ? matchedKode.saldo : val,
               cek: true,
+              isSyntheticReconciliation: true,
               dhpMatch: {
                 matched: true,
                 dhpNetto: val,
@@ -1901,6 +1904,7 @@ export class GasService {
               keluar: val,
               saldo: matchedKode ? Math.max(0, matchedKode.saldo - val) : 0,
               cek: true,
+              isSyntheticReconciliation: true,
               pengirimanMatch: {
                 matched: true,
                 bobotKirim: val,
@@ -2031,6 +2035,7 @@ export class GasService {
               keluar: 0,
               saldo: val,
               cek: true,
+              isSyntheticReconciliation: true,
               dhpMatch: {
                 matched: true,
                 dhpNetto: val,
@@ -2129,6 +2134,7 @@ export class GasService {
               keluar: val,
               saldo: 0,
               cek: true,
+              isSyntheticReconciliation: true,
               setoranMatch: {
                 matched: true,
                 labelNetto: val,
@@ -6194,21 +6200,62 @@ export class GasService {
     return [...data];
   }
 
+  /**
+   * Mendeteksi apakah baris mutasi merupakan entri rekonsiliasi sintetis yang diinjeksikan
+   * dari spreadsheet eksternal (PENGIRIMAN TBK BLD, DHP, BSPP SETORAN, DRYER) dan BUKAN
+   * baris asli dari kartu stok gudang. Entri sintetis tidak boleh dihitung ulang dalam Saldo Snapshot
+   * maupun menggeser tanggal "Mutasi Terakhir" pada menu Saldo Bahan.
+   */
+  public static isSyntheticReconciliationMutasi(m: { id?: string; isSyntheticReconciliation?: boolean } | null | undefined): boolean {
+    if (!m) return false;
+    if (m.isSyntheticReconciliation) return true;
+    const id = String(m.id || '').toLowerCase();
+    if (!id) return false;
+    return (
+      id.includes('-pengiriman-') ||
+      id.includes('-dhp-') ||
+      id.includes('-setoran-') ||
+      id.includes('-dryer-')
+    );
+  }
+
+  private static snapshotCacheClearedOnce = false;
+
   // --- Snapshot Calculation for Date ---
-  public static getSaldoPerTanggal(indexOrName: number | string, tanggalISO: string): SnapshotResult {
-    const komoditasList = this.getCachedKomoditas();
-    let source: KomoditasData | undefined;
-    if (typeof indexOrName === 'number') {
-      source = komoditasList[indexOrName];
-    } else {
-      source = komoditasList.find(k => k.komoditas.toLowerCase().trim() === String(indexOrName).toLowerCase().trim());
+  public static getSaldoPerTanggal(
+    indexOrName: number | string,
+    tanggalISO: string,
+    sourceOverride?: KomoditasData
+  ): SnapshotResult {
+    // Bersihkan cache snapshot lawas di localStorage sekali agar angka lama yang terdistorsi tidak tersisa
+    if (!this.snapshotCacheClearedOnce && typeof localStorage !== 'undefined') {
+      this.snapshotCacheClearedOnce = true;
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith(STORAGE_KEYS.SNAPSHOT_CACHE)) {
+            localStorage.removeItem(key);
+          }
+        }
+      } catch {}
     }
-    if (!source && typeof indexOrName === 'string') {
-      const idx = parseInt(indexOrName, 10);
-      if (!isNaN(idx) && idx >= 0 && idx < komoditasList.length) {
-        source = komoditasList[idx];
+
+    let source: KomoditasData | undefined = sourceOverride;
+    if (!source) {
+      const komoditasList = this.getCachedKomoditas();
+      if (typeof indexOrName === 'number') {
+        source = komoditasList[indexOrName];
+      } else {
+        source = komoditasList.find(k => k.komoditas.toLowerCase().trim() === String(indexOrName).toLowerCase().trim());
+      }
+      if (!source && typeof indexOrName === 'string') {
+        const idx = parseInt(indexOrName, 10);
+        if (!isNaN(idx) && idx >= 0 && idx < komoditasList.length) {
+          source = komoditasList[idx];
+        }
       }
     }
+
     if (!source) {
       return {
         komoditas: `Bahan ${indexOrName}`,
@@ -6219,54 +6266,217 @@ export class GasService {
       };
     }
 
-    const cutoff = new Date(tanggalISO + 'T23:59:59Z').getTime();
+    // Normalisasi tanggal target ke kunci kanonikal WIB 'YYYY-MM-DD' agar bebas bug offset UTC vs WIB
+    const targetDateKey = getTanggalKey(tanggalISO) || String(tanggalISO || '').slice(0, 10);
 
-    // Check cached snapshot in memory/storage by commodity name & date
-    const sourceKey = source.komoditas.replace(/\s+/g, '_');
-    const cacheKey = `${STORAGE_KEYS.SNAPSHOT_CACHE}_${sourceKey}_${tanggalISO}`;
-    const cached = typeof localStorage !== 'undefined' ? localStorage.getItem(cacheKey) : null;
-    if (cached) {
-      try {
-        return JSON.parse(cached);
-      } catch (e) {}
-    }
+    // Siapkan peta saldo berjalan & dual-track SKT/SKM dari kartu stok live
+    const kodeState: Record<string, {
+      saldo: number;
+      hasDual: boolean;
+      saldoSKT: number;
+      saldoSKM: number;
+      realAfterCount: number;
+      realOnOrBeforeCount: number;
+    }> = {};
 
-    // Compute from mutasi up to cutoff date
-    const kodeMap: { [kode: string]: number } = {};
-    source.kodeList.forEach(k => {
-      kodeMap[k.nama] = k.saldo;
+    (source.kodeList || []).forEach(k => {
+      const hasDual = k.saldoSKT !== undefined || k.saldoSKM !== undefined;
+      kodeState[k.nama] = {
+        saldo: Number(k.saldo) || 0,
+        hasDual,
+        saldoSKT: Number(k.saldoSKT) || 0,
+        saldoSKM: Number(k.saldoSKM) || 0,
+        realAfterCount: 0,
+        realOnOrBeforeCount: 0
+      };
     });
 
-    // Invert mutasi that occurred AFTER cutoff
-    source.mutasiTerbaru.forEach(m => {
-      if (m.tanggal) {
-        const t = new Date(m.tanggal).getTime();
-        if (t > cutoff) {
-          if (kodeMap[m.kode] !== undefined) {
-            // Revert mutasi: if was entered (+masuk), subtract; if was used (-keluar), add back
-            kodeMap[m.kode] = kodeMap[m.kode] - (m.masuk || 0) + (m.keluar || 0);
+    // Balikkan HANYA mutasi asli kartu stok (abaikan mutasi rekonsiliasi sintetis) yang terjadi SETELAH targetDateKey (WIB)
+    (source.mutasiTerbaru || []).forEach(m => {
+      if (!m || !m.tanggal) return;
+      if (this.isSyntheticReconciliationMutasi(m)) return;
+
+      const state = kodeState[m.kode];
+      if (!state) return;
+
+      const mutasiDateKey = getTanggalKey(m.tanggal);
+      if (!mutasiDateKey) return;
+
+      if (mutasiDateKey > targetDateKey) {
+        state.realAfterCount += 1;
+        // Revert mutasi: pemasukan (+masuk) dikurangi balik, pengeluaran (-keluar) ditambahkan balik
+        state.saldo = state.saldo - (Number(m.masuk) || 0) + (Number(m.keluar) || 0);
+        if (state.hasDual) {
+          if (m.masukSKT !== undefined || m.keluarSKT !== undefined) {
+            state.saldoSKT = state.saldoSKT - (Number(m.masukSKT) || 0) + (Number(m.keluarSKT) || 0);
+          }
+          if (m.masukSKM !== undefined || m.keluarSKM !== undefined) {
+            state.saldoSKM = state.saldoSKM - (Number(m.masukSKM) || 0) + (Number(m.keluarSKM) || 0);
           }
         }
+      } else {
+        state.realOnOrBeforeCount += 1;
       }
     });
 
-    const result: SnapshotResult = {
+    const outOfWindowKodes: string[] = [];
+    const kodeList = Object.keys(kodeState).map(nama => {
+      const st = kodeState[nama];
+      // Jika seluruh mutasi real yang tersedia di cache (>=10 baris) berada SETELAH targetDateKey,
+      // artinya tanggal historis melewati jendela 15 baris terakhir per tab dari GAS.
+      if (st.realAfterCount >= 10 && st.realOnOrBeforeCount === 0) {
+        outOfWindowKodes.push(nama);
+      }
+
+      const saldoRounded = Math.max(0, Math.round(st.saldo * 10) / 10);
+      if (st.hasDual) {
+        const sktRounded = Math.max(0, Math.round(st.saldoSKT * 10) / 10);
+        const skmRounded = Math.max(0, Math.round(st.saldoSKM * 10) / 10);
+        let kategoriProduksi: 'Murni SKT' | 'Murni SKM' | 'Gabungan' | 'Nol' = 'Nol';
+        if (sktRounded > 0 && skmRounded > 0) kategoriProduksi = 'Gabungan';
+        else if (sktRounded > 0) kategoriProduksi = 'Murni SKT';
+        else if (skmRounded > 0) kategoriProduksi = 'Murni SKM';
+
+        return {
+          nama,
+          saldo: saldoRounded,
+          saldoSKT: sktRounded,
+          saldoSKM: skmRounded,
+          kategoriProduksi
+        };
+      }
+
+      return {
+        nama,
+        saldo: saldoRounded
+      };
+    });
+
+    return {
       komoditas: source.komoditas,
       satuan: source.satuan,
-      tanggal: tanggalISO,
-      kodeList: Object.keys(kodeMap).map(nama => ({
-        nama,
-        saldo: Math.max(0, Math.round(kodeMap[nama] * 10) / 10)
-      }))
+      tanggal: targetDateKey,
+      kodeList,
+      outOfWindowKodes: outOfWindowKodes.length > 0 ? outOfWindowKodes : undefined
+    };
+  }
+
+  /**
+   * Verifikasi Saldo Snapshot historis langsung dari Google Sheet sumber (on-demand)
+   * khusus untuk grade yang tanggal snapshot-nya melampaui jendela 15 baris terakhir di cache GAS.
+   * Dibatasi maksimal 3 permintaan paralel agar aman dari rate limit Google Sheets.
+   */
+  public static async fetchDirectSnapshotForKodes(
+    komoditasName: string,
+    tanggalISO: string,
+    kodeNames: string[]
+  ): Promise<Record<string, number>> {
+    const spreadsheetMap: Record<string, string> = {
+      'tembakau blend': '1_gw2cqKJPeGk8wCex2tAg59-Eru_VmR4ft7HGkZdfdM',
+      'cengkeh': '1OR8hqQ9ESWii5ZsmuEFbd514FFCLbGZKcPvOpK0MB2o',
+      'tembakau & krosok (rajang ii)': '1CB_qQbvOB-_sUUKrewTaDInR-NN3gycRFyGGUNvkZcI',
+      'tembakau & krosok (rajang i)': '1s7o445qm3-r-l3auAK0KkBk3mIJBQMM0ZO643sLNV6E'
     };
 
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.setItem(cacheKey, JSON.stringify(result));
-      } catch (e) {}
+    const spreadsheetId = spreadsheetMap[komoditasName.toLowerCase().trim()];
+    const targetDateKey = getTanggalKey(tanggalISO) || String(tanggalISO || '').slice(0, 10);
+    if (!spreadsheetId || !targetDateKey || kodeNames.length === 0) {
+      return {};
     }
 
-    return result;
+    const parseIndoNum = (raw: string): number | null => {
+      const cleaned = (raw || '').trim().replace(/\s+/g, '');
+      if (!cleaned || cleaned === '-') return null;
+      // Format Indonesia: 6.168,6 atau 10.502,8 atau format US 6168.6
+      const normalized = cleaned.includes(',')
+        ? cleaned.replace(/\./g, '').replace(/,/g, '.')
+        : cleaned;
+      const num = parseFloat(normalized);
+      return isNaN(num) ? null : num;
+    };
+
+    const fetchSingleTab = async (tabName: string): Promise<{ tabName: string; saldo: number | null }> => {
+      try {
+        const csvUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}`;
+        const text = await this.fetchWithTimeout(csvUrl, 15000);
+        if (typeof text !== 'string' || !text || text.trim().startsWith('<')) {
+          return { tabName, saldo: null };
+        }
+
+        const lines = text.split(/\r?\n/);
+        let headerRowIdx = -1;
+        let dateColIdx = 1;
+        let jenisColIdx = 2;
+        let saldoColIdx = 5;
+
+        // Deteksi baris header kolom "HARI DAN TANGGAL" dan kolom "SALDO" (ambil kolom SALDO terakhir jika dual-track)
+        const scanMax = Math.min(lines.length, 25);
+        for (let i = 0; i < scanMax; i++) {
+          const cols = this.parseCSVLine(lines[i]);
+          const upperCols = cols.map(c => c.trim().toUpperCase());
+          const foundDateIdx = upperCols.findIndex(c => c.includes('TANGGAL'));
+          if (foundDateIdx !== -1) {
+            headerRowIdx = i;
+            dateColIdx = foundDateIdx;
+            const foundJenis = upperCols.findIndex(c => c.includes('JENIS') || c.includes('MUTASI'));
+            if (foundJenis !== -1) jenisColIdx = foundJenis;
+
+            let lastSaldoIdx = -1;
+            upperCols.forEach((c, cIdx) => {
+              if (c === 'SALDO' || c === 'SALDO TOTAL' || c === 'TOTAL SALDO' || c.startsWith('SALDO')) {
+                lastSaldoIdx = cIdx;
+              }
+            });
+            if (lastSaldoIdx !== -1) {
+              saldoColIdx = lastSaldoIdx;
+            }
+            break;
+          }
+        }
+
+        const startIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 7;
+        let matchedSaldo: number | null = null;
+
+        for (let i = startIdx; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line || !line.trim()) continue;
+          const cols = this.parseCSVLine(line);
+          const rawDate = (cols[dateColIdx] || '').trim();
+          const rawJenis = (cols[jenisColIdx] || '').trim();
+          if (!rawDate || !rawJenis) continue;
+          if (rawDate.toUpperCase().includes('TANGGAL')) continue;
+          // Abaikan baris ringkasan atas yang jenis mutasinya berupa angka
+          if (/^[\d.,\-\s]+$/.test(rawJenis)) continue;
+
+          const rowDateKey = getTanggalKey(rawDate);
+          if (!rowDateKey) continue;
+          if (rowDateKey <= targetDateKey) {
+            const val = parseIndoNum(cols[saldoColIdx] || '');
+            if (val !== null) {
+              matchedSaldo = Math.max(0, Math.round(val * 10) / 10);
+            }
+          }
+        }
+
+        return { tabName, saldo: matchedSaldo };
+      } catch {
+        return { tabName, saldo: null };
+      }
+    };
+
+    const results: Record<string, number> = {};
+    const CHUNK_SIZE = 3;
+    for (let i = 0; i < kodeNames.length; i += CHUNK_SIZE) {
+      const batch = kodeNames.slice(i, i + CHUNK_SIZE);
+      const batchRes = await Promise.all(batch.map(fetchSingleTab));
+      batchRes.forEach(item => {
+        if (item.saldo !== null) {
+          results[item.tabName] = item.saldo;
+        }
+      });
+    }
+
+    return results;
   }
 
   // --- Network Fetch with Fast Server Proxy & Graceful Timeout (with Direct GAS/CSV Fallback for Cloudflare / Static Hosting) ---
@@ -8560,7 +8770,10 @@ function getSaldoPerTanggal(index, tanggalISO) {
   }
 
   var ss = SpreadsheetApp.openById(source.spreadsheetId);
-  var sheetNames = ss.getSheets().map(function(s) { return s.getName(); });
+  // Filter excluded sheets (MASTER, REKAP, dll) SEBELUM fetchAllSheetsData_ agar indeks sheetNames selalu sejajar 1:1 dengan valueRanges
+  var sheetNames = ss.getSheets()
+    .map(function(s) { return s.getName(); })
+    .filter(function(name) { return !isExcludedSheet_(name); });
   var valueRanges = fetchAllSheetsData_(source.spreadsheetId, sheetNames);
   var kodeList = [];
   var totalSaldoCutoff = 0;
@@ -8568,8 +8781,6 @@ function getSaldoPerTanggal(index, tanggalISO) {
   var totalSKMCutoff = 0;
 
   for (var idx = 0; idx < sheetNames.length; idx++) {
-    if (String(sheetNames[idx]).trim().toUpperCase() === 'MASTER') continue;
-
     var vr = valueRanges[idx];
     var values = (vr && vr.values) || [];
     if (!values.length) continue;

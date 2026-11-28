@@ -66,6 +66,7 @@ export interface MutasiItem {
   saldoSKT?: number;
   saldoSKM?: number;
   cek: boolean;
+  isSyntheticReconciliation?: boolean;
   dhpMatch?: {
     matched: boolean;
     dhpNetto: number;
@@ -227,7 +228,14 @@ export interface SnapshotResult {
   komoditas: string;
   satuan: string;
   tanggal: string;
-  kodeList: { nama: string; saldo: number }[];
+  kodeList: {
+    nama: string;
+    saldo: number;
+    saldoSKT?: number;
+    saldoSKM?: number;
+    kategoriProduksi?: KategoriProduksi;
+  }[];
+  outOfWindowKodes?: string[];
   error?: string;
 }
 
