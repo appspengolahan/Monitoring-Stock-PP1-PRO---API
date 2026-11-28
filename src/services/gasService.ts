@@ -6434,8 +6434,13 @@ export class GasService {
           }
         }
 
-        const startIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 7;
+        const startIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 3;
         let matchedSaldo: number | null = null;
+
+        // Deteksi format dual-track (Cengkeh & Rajang II: Col 5 = Saldo SKT, Col 8 = Saldo SKM, Col 9 = Saldo Total, Col 10 = TRUE/FALSE)
+        const isLikelyDualTrack =
+          komoditasName.toLowerCase().includes('cengkeh') ||
+          komoditasName.toLowerCase().includes('rajang ii');
 
         for (let i = startIdx; i < lines.length; i++) {
           const line = lines[i];
@@ -6451,7 +6456,15 @@ export class GasService {
           const rowDateKey = getTanggalKey(rawDate);
           if (!rowDateKey) continue;
           if (rowDateKey <= targetDateKey) {
-            const val = parseIndoNum(cols[saldoColIdx] || '');
+            let effectiveSaldoCol = saldoColIdx;
+            if (headerRowIdx === -1 && isLikelyDualTrack) {
+              const col9Val = parseIndoNum(cols[9] || '');
+              const col10Flag = (cols[10] || '').trim().toUpperCase();
+              if (col9Val !== null && (col10Flag === 'TRUE' || col10Flag === 'FALSE' || parseIndoNum(cols[8] || '') !== null)) {
+                effectiveSaldoCol = 9;
+              }
+            }
+            const val = parseIndoNum(cols[effectiveSaldoCol] || '');
             if (val !== null) {
               matchedSaldo = Math.max(0, Math.round(val * 10) / 10);
             }
