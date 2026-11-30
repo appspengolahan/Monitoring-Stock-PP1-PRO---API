@@ -1,4 +1,4 @@
-import { KomoditasData, BSPPData, BSPPEntry, SnapshotResult, UserSession, UserRole, UserAccessConfig, CustomJenisMutasiItem, DHPEntry, SetoranEntry, SetoranCengkehEntry, PengirimanBlendEntry, CengkehDryerEntry, ReconciliationDisplayConfig, RoleStatus, KodeItem } from '../types/index';
+import { KomoditasData, BSPPData, BSPPEntry, SnapshotResult, UserSession, UserRole, UserAccessConfig, CustomJenisMutasiItem, DHPEntry, SetoranEntry, SetoranCengkehEntry, PengirimanBlendEntry, CengkehDryerEntry, ReconciliationDisplayConfig, RoleStatus, KodeItem, PendingReconciliationItem } from '../types/index';
 import { INITIAL_KOMODITAS_DATA, INITIAL_BSPP_DATA, INITIAL_USER_CONFIGS } from './mockData';
 import { parseDateIndo, normalizeDateToIso, getTanggalKey, getEpochTime } from '../utils/dateUtils';
 import { TelemetryService } from './telemetryService';
@@ -1316,8 +1316,8 @@ export class GasService {
       // Bersihkan entri dari sheet rekap/validasi, baris angka, atau nama bahan yang tercampur di jenisMutasi
       const rawMutasi = (k.mutasiTerbaru || []).filter(m => {
         if (!m) return false;
-        // Bersihkan entri sintetis DHP Blend & Rajang II lama agar dievaluasi ulang secara bersih
-        if (m.id && (m.id.startsWith('tembakau-blend-dhp-') || m.id.startsWith('tembakau---krosok--rajang-ii--dhp-'))) return false;
+        // Bersihkan seluruh entri sintetis rekonsiliasi lama dari cache agar mutasi selalu murni berasal dari Sheet Mutasi Gudang
+        if (this.isSyntheticReconciliationMutasi(m)) return false;
 
         // Tolak baris yang berasal dari tab summary/rekap/validasi
         if (this.isNonMaterialSheetName(m.kode)) return false;
@@ -1349,6 +1349,18 @@ export class GasService {
         ...m,
         tanggal: normalizeDateToIso(m.tanggal, m.tanggal || '')
       }));
+
+      // Batas tanggal paling awal dalam jendela mutasiTerbaru yang ditarik dari Sheet Gudang
+      // Agar entri historis di luar jendela 250 baris tidak salah ditandai sebagai "Belum Diinput Gudang"
+      const minMutasiEpoch = normalizedMutasi.reduce((min, m) => {
+        const ep = getEpochTime(m.tanggal);
+        return ep > 0 && ep < min ? ep : min;
+      }, Infinity);
+      const isWithinOrAfterMutasiWindow = (tgl?: string | null) => {
+        if (minMutasiEpoch === Infinity) return true;
+        const ep = getEpochTime(tgl);
+        return ep === 0 || ep >= minMutasiEpoch;
+      };
 
       if (k.komoditas.includes('Rajang II')) {
         let totalSKT = 0;
@@ -1458,19 +1470,15 @@ export class GasService {
           if (matchedDHP) {
             const dKey = `${getTanggalKey(matchedDHP.tanggal)}_${(matchedDHP.nama || '').trim().toUpperCase()}`;
             matchedDhpSet.add(dKey);
-            let masukVal = Number(m.masuk) || 0;
+            const masukVal = Number(m.masuk) || 0;
             const dhpVal = Number(matchedDHP.nettoKg) || 0;
-            // Jika masukVal bernilai 0 (karena formatting koma di spreadsheet atau belum terisi), sesuaikan dengan data DHP terverifikasi
-            if (masukVal === 0 && dhpVal > 0) {
-              masukVal = dhpVal;
-            }
             const diff = Math.round((masukVal - dhpVal) * 10) / 10;
             return {
               ...m,
               masuk: masukVal,
               masukSKT: m.masukSKT !== undefined && m.masukSKT > 0 ? m.masukSKT : (matchedDHP.jalur === 'SKT' ? masukVal : 0),
               masukSKM: m.masukSKM !== undefined && m.masukSKM > 0 ? m.masukSKM : (matchedDHP.jalur === 'SKM' ? masukVal : 0),
-              cek: diff === 0 ? true : m.cek,
+              cek: diff === 0 && masukVal > 0 ? true : m.cek,
               dhpMatch: {
                 matched: true,
                 dhpNetto: dhpVal,
@@ -1484,9 +1492,11 @@ export class GasService {
           return m;
         });
 
-        // Pastikan seluruh entri DHP yang sah selalu ada di mutasi Rajang II
-        // (mencegah bahan hilang jika pemanggilan spreadsheet dibatasi kuota baris)
+        // Catat entri DHP yang belum ditemukan di Sheet Mutasi Gudang secara terpisah (TIDAK disuntik ke tabel mutasi)
+        const pendingReconciliation: PendingReconciliationItem[] = [];
         dhpList.forEach(dhpItem => {
+          const val = Number(dhpItem.nettoKg) || 0;
+          if (val <= 0) return;
           const rawD = (dhpItem.nama || '').trim().toUpperCase();
           const dKey = `${getTanggalKey(dhpItem.tanggal)}_${rawD}`;
           if (matchedDhpSet.has(dKey)) return;
@@ -1502,30 +1512,18 @@ export class GasService {
             return sameDate && (isHasilProses(m.jenisMutasi) || !!m.dhpMatch) && sameKode;
           });
 
-          if (!alreadyExists) {
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(dhpItem.tanggal)) {
             matchedDhpSet.add(dKey);
-            const val = Number(dhpItem.nettoKg) || 0;
-            enrichedMutasi.unshift({
-              id: `tembakau---krosok--rajang-ii--dhp-${cleanD}-${getTanggalKey(dhpItem.tanggal) || '2026-10-15'}`,
-              tanggal: dhpItem.tanggal || '2026-10-15T00:00:00.000Z',
+            pendingReconciliation.push({
+              id: `pending-rajang2-dhp-${cleanD}-${getTanggalKey(dhpItem.tanggal) || 'nodate'}`,
+              tanggal: normalizeDateToIso(dhpItem.tanggal, dhpItem.tanggal || ''),
               kode: kodeName,
               jenisMutasi: 'Pemasukan Hasil Proses',
-              masuk: val,
-              keluar: 0,
-              saldo: matchedKode ? matchedKode.saldo : val,
-              masukSKT: dhpItem.jalur === 'SKT' ? val : 0,
-              masukSKM: dhpItem.jalur === 'SKM' ? val : 0,
-              saldoSKT: matchedKode ? (matchedKode.saldoSKT || 0) : (dhpItem.jalur === 'SKT' ? val : 0),
-              saldoSKM: matchedKode ? (matchedKode.saldoSKM || 0) : (dhpItem.jalur === 'SKM' ? val : 0),
-              cek: true,
-              isSyntheticReconciliation: true,
-              dhpMatch: {
-                matched: true,
-                dhpNetto: val,
-                selisih: 0,
-                sumber: dhpItem.sumber,
-                jalur: dhpItem.jalur
-              }
+              kategori: 'DHP',
+              arah: 'masuk',
+              nilaiKg: val,
+              sumber: dhpItem.sumber || 'DHP Rajang II',
+              keterangan: dhpItem.jalur ? `Jalur ${dhpItem.jalur}` : undefined
             });
           }
         });
@@ -1544,42 +1542,47 @@ export class GasService {
           if (!isSetoran(m.jenisMutasi) || setoranList.length === 0) return m;
           const mKode = (m.kode || '').trim().toUpperCase();
           const mDateKey = getTanggalKey(m.tanggal);
+          if (!mDateKey) return m;
 
-          const matchedSetoran = setoranList.find(s => {
+          const isKodeSetoranMatch = (rawS: string) => {
+            const cleanS = rawS.replace(/[^A-Z0-9]/g, '');
+            const cleanM = mKode.replace(/[^A-Z0-9]/g, '');
+            if (cleanS === cleanM) return true;
+            if (cleanM === 'KASTURI2024BE1' && cleanS === 'KASTURI2023SN') return true;
+            return cleanS.includes(cleanM) || cleanM.includes(cleanS);
+          };
+
+          let matchedSetoran = setoranList.find(s => {
             const rawS = (s.nama || '').trim().toUpperCase();
             if (/^\d+$/.test(rawS) || rawS.includes(':') || rawS.length < 3) return false;
             const sDateKey = getTanggalKey(s.tanggal);
-            const dateMatch = !mDateKey || !sDateKey || sDateKey === mDateKey ||
-              Math.abs(getEpochTime(m.tanggal) - getEpochTime(s.tanggal)) <= 86400000;
-            const cleanS = rawS.replace(/[^A-Z0-9]/g, '');
-            const cleanM = mKode.replace(/[^A-Z0-9]/g, '');
-
-            // Exact match
-            if (cleanS === cleanM) return dateMatch;
-
-            // Pemetaan variasi/alias khusus bahan di Rajang II:
-            // "KASTURI 2024 (BE) - 1" pada mutasi vs "Kasturi 2023 (SN)" pada BSPP Setoran baris ke-28
-            if (cleanM === 'KASTURI2024BE1' && cleanS === 'KASTURI2023SN') {
-              return dateMatch;
-            }
-
-            const kodeMatch = cleanS === cleanM || cleanS.includes(cleanM) || cleanM.includes(cleanS);
-            return dateMatch && kodeMatch;
+            return !!sDateKey && sDateKey === mDateKey && isKodeSetoranMatch(rawS);
           });
 
+          if (!matchedSetoran) {
+            matchedSetoran = setoranList.find(s => {
+              const rawS = (s.nama || '').trim().toUpperCase();
+              if (/^\d+$/.test(rawS) || rawS.includes(':') || rawS.length < 3) return false;
+              const sDateKey = getTanggalKey(s.tanggal);
+              if (!sDateKey) return false;
+              const sKey = `${sDateKey}_${rawS}`;
+              if (matchedSetoranSet.has(sKey)) return false;
+              const dateMatch = Math.abs(getEpochTime(m.tanggal) - getEpochTime(s.tanggal)) <= 86400000;
+              return dateMatch && isKodeSetoranMatch(rawS);
+            });
+          }
+
           if (matchedSetoran) {
-            matchedSetoranSet.add((matchedSetoran.nama || '').trim().toUpperCase());
-            let keluarVal = Number(m.keluar) || 0;
+            const sKey = `${getTanggalKey(matchedSetoran.tanggal)}_${(matchedSetoran.nama || '').trim().toUpperCase()}`;
+            matchedSetoranSet.add(sKey);
+            const keluarVal = Number(m.keluar) || 0;
             const labelVal = Number(matchedSetoran.labelNettoKg) || 0;
-            if (keluarVal === 0 && labelVal > 0) {
-              keluarVal = labelVal;
-            }
             const diff = Math.round((keluarVal - labelVal) * 10) / 10;
             return {
               ...m,
               keluar: keluarVal,
               keluarSKT: m.keluarSKT !== undefined && m.keluarSKT > 0 ? m.keluarSKT : keluarVal,
-              cek: diff === 0 ? true : m.cek,
+              cek: diff === 0 && keluarVal > 0 ? true : m.cek,
               setoranMatch: {
                 matched: true,
                 labelNetto: labelVal,
@@ -1592,10 +1595,14 @@ export class GasService {
           return m;
         });
 
-        // Pastikan seluruh entri Setoran yang sah (34 Bahan dari BSPP SETORAN - Kolom H) selalu ada di mutasi Rajang II
+        // Catat entri BSPP SETORAN yang belum tercatat di Sheet Mutasi Gudang secara terpisah
         setoranList.forEach(setItem => {
+          const val = Number(setItem.labelNettoKg) || 0;
+          if (val <= 0) return;
           const rawS = (setItem.nama || '').trim().toUpperCase();
-          if (matchedSetoranSet.has(rawS)) return;
+          const sDateKey = getTanggalKey(setItem.tanggal);
+          const sKey = `${sDateKey}_${rawS}`;
+          if (matchedSetoranSet.has(sKey)) return;
           const cleanS = rawS.replace(/[^A-Z0-9]/g, '');
 
           const matchedKode = (enrichedKodeList || []).find(kd => {
@@ -1607,35 +1614,22 @@ export class GasService {
           const alreadyExists = fullyEnrichedMutasi.some(m => {
             const cleanM = (m.kode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
             const mDateKey = getTanggalKey(m.tanggal);
-            const sDateKey = getTanggalKey(setItem.tanggal);
-            const sameDate = !mDateKey || !sDateKey || mDateKey === sDateKey || Math.abs(getEpochTime(m.tanggal) - getEpochTime(setItem.tanggal)) <= 86400000;
-            return sameDate && (m.jenisMutasi === 'Pengeluaran Setoran' || !!m.setoranMatch) && 
+            const sameDate = !!(mDateKey && sDateKey) && (mDateKey === sDateKey || Math.abs(getEpochTime(m.tanggal) - getEpochTime(setItem.tanggal)) <= 86400000);
+            return sameDate && (m.jenisMutasi === 'Pengeluaran Setoran' || !!m.setoranMatch) &&
                    (cleanM === cleanS || cleanS.includes(cleanM) || cleanM.includes(cleanS));
           });
 
-          if (!alreadyExists) {
-            matchedSetoranSet.add(rawS);
-            const val = Number(setItem.labelNettoKg) || 0;
-            fullyEnrichedMutasi.push({
-              id: `tembakau---krosok--rajang-ii--setoran-${cleanS}-${getTanggalKey(setItem.tanggal) || '2026-10-10'}`,
-              tanggal: setItem.tanggal || '2026-10-10T00:00:00.000Z',
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(setItem.tanggal)) {
+            matchedSetoranSet.add(sKey);
+            pendingReconciliation.push({
+              id: `pending-rajang2-setoran-${cleanS}-${sDateKey || 'nodate'}`,
+              tanggal: normalizeDateToIso(setItem.tanggal, setItem.tanggal || ''),
               kode: kodeName,
               jenisMutasi: 'Pengeluaran Setoran',
-              masuk: 0,
-              keluar: val,
-              saldo: matchedKode ? matchedKode.saldo : 0,
-              keluarSKT: val,
-              keluarSKM: 0,
-              saldoSKT: matchedKode ? (matchedKode.saldoSKT || 0) : 0,
-              saldoSKM: matchedKode ? (matchedKode.saldoSKM || 0) : 0,
-              cek: true,
-              isSyntheticReconciliation: true,
-              setoranMatch: {
-                matched: true,
-                labelNetto: val,
-                selisih: 0,
-                sumber: 'BSPP SETORAN'
-              }
+              kategori: 'Setoran',
+              arah: 'keluar',
+              nilaiKg: val,
+              sumber: 'BSPP SETORAN'
             });
           }
         });
@@ -1659,6 +1653,7 @@ export class GasService {
           };
         });
 
+        pendingReconciliation.sort((a, b) => getEpochTime(b.tanggal) - getEpochTime(a.tanggal));
         const cleanSaldoTotal = Math.round(enrichedKodeList.reduce((acc, kd) => acc + (Number(kd.saldo) || 0), 0) * 10) / 10;
         return {
           ...k,
@@ -1666,6 +1661,7 @@ export class GasService {
           kodeList: enrichedKodeList,
           jumlahKode: enrichedKodeList.length,
           mutasiTerbaru: finalEnrichedMutasi.slice(0, 250),
+          pendingReconciliation,
           saldoSKTTotal: Math.round(totalSKT * 10) / 10,
           saldoSKMTotal: Math.round(totalSKM * 10) / 10
         };
@@ -1728,7 +1724,7 @@ export class GasService {
             matchedDhpBlendSet.add(bKey1);
             matchedDhpBlendSet.add(bKey2);
 
-            let masukVal = Number(m.masuk) || 0;
+            const masukVal = Number(m.masuk) || 0;
             const dhpTotalVal = Number(matchedDHP.nettoKg) || 0;
 
             // Periksa apakah mutasi gudang ini dicatat per batch molen individual atau total
@@ -1744,14 +1740,11 @@ export class GasService {
               }
             }
 
-            if (masukVal === 0 && dhpTargetVal > 0) {
-              masukVal = dhpTargetVal;
-            }
             const diff = Math.round((masukVal - dhpTargetVal) * 10) / 10;
             return {
               ...m,
               masuk: masukVal,
-              cek: Math.abs(diff) <= 0.1 ? true : m.cek,
+              cek: Math.abs(diff) <= 0.1 && masukVal > 0 ? true : m.cek,
               dhpMatch: {
                 matched: true,
                 dhpNetto: dhpTargetVal,
@@ -1766,8 +1759,11 @@ export class GasService {
           return m;
         });
 
-        // Pastikan seluruh entri DHP Blend yang sah selalu ada di mutasi Tembakau Blend
+        // Catat entri DHP Blend yang belum tercatat di Sheet Mutasi Gudang secara terpisah (TIDAK disuntik ke tabel mutasi)
+        const pendingReconciliation: PendingReconciliationItem[] = [];
         dhpBlendList.forEach(dhpItem => {
+          const val = Number(dhpItem.nettoKg) || 0;
+          if (val <= 0) return;
           const rawD = (dhpItem.nama || '').trim().toUpperCase();
           const cleanD = this.normalizeBlendKodeAlias(rawD);
           const dDateKey = getTanggalKey(dhpItem.tanggal);
@@ -1782,33 +1778,24 @@ export class GasService {
 
           const alreadyExists = enrichedMutasi.some(m => {
             const mDateKey = getTanggalKey(m.tanggal);
-            const sameDate = mDateKey && dDateKey && mDateKey === dDateKey;
+            const sameDate = !!(mDateKey && dDateKey) && mDateKey === dDateKey;
             const sameKode = this.isBlendMaterialMatch(dhpItem.nama, m.kode);
             return sameDate && (isHasilBlend(m.jenisMutasi) || !!m.dhpMatch) && sameKode;
           });
 
-          if (!alreadyExists) {
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(dhpItem.tanggal)) {
             matchedDhpBlendSet.add(bKey1);
             matchedDhpBlendSet.add(bKey2);
-            const val = Number(dhpItem.nettoKg) || 0;
-            enrichedMutasi.unshift({
-              id: `tembakau-blend-dhp-${cleanD}-${getTanggalKey(dhpItem.tanggal) || '2026-10-15'}`,
-              tanggal: dhpItem.tanggal || '2026-10-15T00:00:00.000Z',
+            pendingReconciliation.push({
+              id: `pending-blend-dhp-${cleanD}-${dDateKey || 'nodate'}`,
+              tanggal: normalizeDateToIso(dhpItem.tanggal, dhpItem.tanggal || ''),
               kode: kodeName,
               jenisMutasi: 'Pemasukan Hasil Blend',
-              masuk: val,
-              keluar: 0,
-              saldo: matchedKode ? matchedKode.saldo : val,
-              cek: true,
-              isSyntheticReconciliation: true,
-              dhpMatch: {
-                matched: true,
-                dhpNetto: val,
-                selisih: 0,
-                sumber: dhpItem.sumber || 'DHP Blend (Kolom I)',
-                jalur: dhpItem.jalur || 'Wagir',
-                molenList: dhpItem.molenList
-              }
+              kategori: 'DHP',
+              arah: 'masuk',
+              nilaiKg: val,
+              sumber: dhpItem.sumber || 'DHP Blend (Kolom I)',
+              keterangan: dhpItem.jalur ? `Jalur ${dhpItem.jalur}` : undefined
             });
           }
         });
@@ -1821,36 +1808,47 @@ export class GasService {
           if (!m.jenisMutasi.toLowerCase().includes('pengiriman') || pengirimanList.length === 0) return m;
           const mKode = (m.kode || '').trim().toUpperCase();
           const mDateKey = getTanggalKey(m.tanggal);
+          if (!mDateKey) return m;
           const mJenis = (m.jenisMutasi || '').toUpperCase();
 
-          const matchedP = pengirimanList.find(p => {
+          const isPengirimanKodeTujuanMatch = (p: PengirimanBlendEntry) => {
             const rawP = (p.nama || '').trim().toUpperCase();
             if (/^\d+$/.test(rawP) || rawP.includes(':') || rawP.length < 2) return false;
-            const pDateKey = getTanggalKey(p.tanggal);
-            const dateMatch = !mDateKey || !pDateKey || pDateKey === mDateKey ||
-              Math.abs(getEpochTime(m.tanggal) - getEpochTime(p.tanggal)) <= 86400000;
             const cleanP = this.normalizeBlendKodeAlias(rawP);
             const cleanM = this.normalizeBlendKodeAlias(mKode);
             const kodeMatch = cleanP === cleanM || cleanP.includes(cleanM) || cleanM.includes(cleanP);
             const cleanTujuan = (p.tujuan || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
             const tujuanMatch = mJenis.includes(cleanTujuan) || cleanTujuan.includes(mJenis.replace(/PENGIRIMAN/g, '').replace(/[^A-Z0-9]/g, '')) ||
               (mJenis.includes('PSM') && (cleanTujuan.includes('SITIREJO') || cleanTujuan.includes('NIWEN')));
-            return dateMatch && kodeMatch && tujuanMatch;
+            return kodeMatch && tujuanMatch;
+          };
+
+          let matchedP = pengirimanList.find(p => {
+            const pDateKey = getTanggalKey(p.tanggal);
+            return !!pDateKey && pDateKey === mDateKey && isPengirimanKodeTujuanMatch(p);
           });
+
+          if (!matchedP) {
+            matchedP = pengirimanList.find(p => {
+              const pDateKey = getTanggalKey(p.tanggal);
+              if (!pDateKey) return false;
+              const pKey = `${(p.nama || '').trim().toUpperCase()}_${pDateKey}_${(p.tujuan || '').trim().toUpperCase()}`;
+              if (matchedPengirimanSet.has(pKey)) return false;
+              const dateMatch = Math.abs(getEpochTime(m.tanggal) - getEpochTime(p.tanggal)) <= 86400000;
+              return dateMatch && isPengirimanKodeTujuanMatch(p);
+            });
+          }
 
           if (matchedP) {
             const pKey = `${(matchedP.nama || '').trim().toUpperCase()}_${getTanggalKey(matchedP.tanggal)}_${(matchedP.tujuan || '').trim().toUpperCase()}`;
             matchedPengirimanSet.add(pKey);
-            let keluarVal = Number(m.keluar) || 0;
+            const keluarVal = Number(m.keluar) || 0;
             const bobotVal = Number(matchedP.bobotKg) || 0;
-            if (keluarVal === 0 && bobotVal > 0) {
-              keluarVal = bobotVal;
-            }
             const diff = Math.round((keluarVal - bobotVal) * 10) / 10;
             return {
               ...m,
               keluar: keluarVal,
-              cek: diff === 0 ? true : m.cek,
+              cek: diff === 0 && keluarVal > 0 ? true : m.cek,
               pengirimanMatch: {
                 matched: true,
                 bobotKirim: bobotVal,
@@ -1864,9 +1862,12 @@ export class GasService {
           return m;
         });
 
-        // Pastikan seluruh entri Pengiriman Blend yang sah selalu ada di mutasi Tembakau Blend
+        // Catat entri Pengiriman Blend yang belum tercatat di Sheet Mutasi Gudang secara terpisah
         pengirimanList.forEach((pItem, pIdx) => {
-          const pKey = `${(pItem.nama || '').trim().toUpperCase()}_${getTanggalKey(pItem.tanggal)}_${(pItem.tujuan || '').trim().toUpperCase()}`;
+          const val = Number(pItem.bobotKg) || 0;
+          if (val <= 0) return;
+          const pDateKey = getTanggalKey(pItem.tanggal);
+          const pKey = `${(pItem.nama || '').trim().toUpperCase()}_${pDateKey}_${(pItem.tujuan || '').trim().toUpperCase()}`;
           if (matchedPengirimanSet.has(pKey)) return;
           const cleanP = this.normalizeBlendKodeAlias(pItem.nama || '');
           const matchedKode = (k.kodeList || []).find(kd => {
@@ -1883,8 +1884,7 @@ export class GasService {
           const alreadyExists = fullyEnrichedMutasi.some(m => {
             const cleanM = this.normalizeBlendKodeAlias(m.kode || '');
             const mDateKey = getTanggalKey(m.tanggal);
-            const pDateKey = getTanggalKey(pItem.tanggal);
-            const sameDate = !mDateKey || !pDateKey || mDateKey === pDateKey || Math.abs(getEpochTime(m.tanggal) - getEpochTime(pItem.tanggal)) <= 86400000;
+            const sameDate = !!(mDateKey && pDateKey) && (mDateKey === pDateKey || Math.abs(getEpochTime(m.tanggal) - getEpochTime(pItem.tanggal)) <= 86400000);
             const cleanTujuan = (pItem.tujuan || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
             const mJenis = (m.jenisMutasi || '').toUpperCase();
             const sameTujuan = mJenis.includes(cleanTujuan) || cleanTujuan.includes(mJenis.replace(/PENGIRIMAN/g, '').replace(/[^A-Z0-9]/g, '')) ||
@@ -1892,26 +1892,18 @@ export class GasService {
             return sameDate && (cleanM === cleanP || cleanP.includes(cleanM) || cleanM.includes(cleanP)) && sameTujuan;
           });
 
-          if (!alreadyExists) {
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(pItem.tanggal)) {
             matchedPengirimanSet.add(pKey);
-            const val = Number(pItem.bobotKg) || 0;
-            fullyEnrichedMutasi.push({
-              id: `tembakau-blend-pengiriman-${cleanP}-${getTanggalKey(pItem.tanggal) || '2026-10-12'}-${pIdx}`,
-              tanggal: pItem.tanggal || '2026-10-12T00:00:00.000Z',
+            pendingReconciliation.push({
+              id: `pending-blend-pengiriman-${cleanP}-${pDateKey || 'nodate'}-${pIdx}`,
+              tanggal: normalizeDateToIso(pItem.tanggal, pItem.tanggal || ''),
               kode: kodeName,
               jenisMutasi: jenisLabel,
-              masuk: 0,
-              keluar: val,
-              saldo: matchedKode ? Math.max(0, matchedKode.saldo - val) : 0,
-              cek: true,
-              isSyntheticReconciliation: true,
-              pengirimanMatch: {
-                matched: true,
-                bobotKirim: val,
-                selisih: 0,
-                sumber: pItem.sumber || 'PENGIRIMAN TBK BLD',
-                tujuan: pItem.tujuan
-              }
+              kategori: 'Pengiriman',
+              arah: 'keluar',
+              nilaiKg: val,
+              sumber: pItem.sumber || 'PENGIRIMAN TBK BLD',
+              keterangan: pItem.tujuan
             });
           }
         });
@@ -1935,6 +1927,7 @@ export class GasService {
           };
         });
 
+        pendingReconciliation.sort((a, b) => getEpochTime(b.tanggal) - getEpochTime(a.tanggal));
         const cleanSaldoTotal = Math.round(cleanKodeList.reduce((acc, kd) => acc + (Number(kd.saldo) || 0), 0) * 10) / 10;
         finalEnrichedMutasi.sort((a, b) => new Date(b.tanggal || 0).getTime() - new Date(a.tanggal || 0).getTime());
         return {
@@ -1942,7 +1935,8 @@ export class GasService {
           saldoTotal: cleanSaldoTotal,
           kodeList: cleanKodeList,
           jumlahKode: cleanKodeList.length,
-          mutasiTerbaru: finalEnrichedMutasi.slice(0, 250)
+          mutasiTerbaru: finalEnrichedMutasi.slice(0, 250),
+          pendingReconciliation
         };
       }
 
@@ -1983,23 +1977,20 @@ export class GasService {
 
             const matchedDryer = dryerList.find(d => {
               const dDateKey = getTanggalKey(d.tanggal);
-              const dateMatch = !mDateKey || !dDateKey || dDateKey === mDateKey;
+              const dateMatch = !!(mDateKey && dDateKey) && dDateKey === mDateKey;
               const kodeMatch = this.isCengkehMaterialMatch(d.nama, mKode);
               return dateMatch && kodeMatch;
             });
 
             if (matchedDryer) {
               matchedDryerSet.add(matchedDryer.partai);
-              let masukVal = Number(m.masuk) || 0;
+              const masukVal = Number(m.masuk) || 0;
               const dryerVal = Number(matchedDryer.hasilDryerKg) || 0;
-              if (masukVal === 0 && dryerVal > 0) {
-                masukVal = dryerVal;
-              }
               const diff = Math.round((masukVal - dryerVal) * 10) / 10;
               return {
                 ...m,
                 masuk: masukVal,
-                cek: diff === 0 ? true : m.cek,
+                cek: diff === 0 && masukVal > 0 ? true : m.cek,
                 dhpMatch: {
                   matched: true,
                   dhpNetto: dryerVal,
@@ -2014,35 +2005,29 @@ export class GasService {
           return m;
         });
 
-        // Pastikan entri sah dari SOURCE HASIL DRYER selalu ada di mutasi Cengkeh
+        // Catat entri SOURCE HASIL DRYER yang belum tercatat di Sheet Mutasi Gudang secara terpisah
+        const pendingReconciliation: PendingReconciliationItem[] = [];
         dryerList.forEach(dryerItem => {
+          const val = Number(dryerItem.hasilDryerKg) || 0;
+          if (val <= 0) return;
           if (matchedDryerSet.has(dryerItem.partai)) return;
           const cleanP = dryerItem.partai.replace(/[^A-Z0-9]/g, '');
+          const dDateKey = getTanggalKey(dryerItem.tanggal);
           const alreadyExists = enrichedMutasi.some(m => {
             const mDateKey = getTanggalKey(m.tanggal);
-            const dDateKey = getTanggalKey(dryerItem.tanggal);
-            return mDateKey === dDateKey && (isHasilDryer(m.jenisMutasi) || !!m.dhpMatch);
+            return !!(mDateKey && dDateKey) && mDateKey === dDateKey && (isHasilDryer(m.jenisMutasi) || !!m.dhpMatch);
           });
-          if (!alreadyExists) {
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(dryerItem.tanggal)) {
             matchedDryerSet.add(dryerItem.partai);
-            const val = dryerItem.hasilDryerKg;
-            enrichedMutasi.unshift({
-              id: `cengkeh-dryer-${cleanP}`,
-              tanggal: dryerItem.tanggal || '2026-09-24T00:00:00.000Z',
-              kode: 'MANADO GRADE A (2024)',
+            pendingReconciliation.push({
+              id: `pending-cengkeh-dryer-${cleanP}`,
+              tanggal: normalizeDateToIso(dryerItem.tanggal, dryerItem.tanggal || ''),
+              kode: dryerItem.nama || 'MANADO GRADE A (2024)',
               jenisMutasi: 'Pemasukan Hasil Proses',
-              masuk: val,
-              keluar: 0,
-              saldo: val,
-              cek: true,
-              isSyntheticReconciliation: true,
-              dhpMatch: {
-                matched: true,
-                dhpNetto: val,
-                selisih: 0,
-                sumber: `Dryer (${dryerItem.partai})`,
-                jalur: 'Cengkeh'
-              }
+              kategori: 'Dryer',
+              arah: 'masuk',
+              nilaiKg: val,
+              sumber: `Dryer (${dryerItem.partai})`
             });
           }
         });
@@ -2061,16 +2046,19 @@ export class GasService {
           if (!isSetoran(m.jenisMutasi) || setoranCengkehList.length === 0) return m;
           const mKode = (m.kode || '').trim().toUpperCase();
           const mDateKey = getTanggalKey(m.tanggal);
+          if (!mDateKey) return m;
 
           let matchedSetoran = setoranCengkehList.find(s => {
             const sDateKey = getTanggalKey(s.tanggal);
-            return mDateKey && sDateKey && sDateKey === mDateKey && this.isCengkehMaterialMatch(s.nama, mKode);
+            return !!sDateKey && sDateKey === mDateKey && this.isCengkehMaterialMatch(s.nama, mKode);
           });
           if (!matchedSetoran) {
             matchedSetoran = setoranCengkehList.find(s => {
               const sDateKey = getTanggalKey(s.tanggal);
-              const dateMatch = !mDateKey || !sDateKey || sDateKey === mDateKey ||
-                Math.abs(getEpochTime(m.tanggal) - getEpochTime(s.tanggal)) <= 86400000;
+              if (!sDateKey) return false;
+              const sKey = s.nama + '_' + (s.tanggal || '');
+              if (matchedSetoranCengkehSet.has(sKey)) return false;
+              const dateMatch = Math.abs(getEpochTime(m.tanggal) - getEpochTime(s.tanggal)) <= 86400000;
               return dateMatch && this.isCengkehMaterialMatch(s.nama, mKode);
             });
           }
@@ -2083,9 +2071,6 @@ export class GasService {
               keluarVal = sumDual;
             }
             const sVal = Number(matchedSetoran.totalKg) || 0;
-            if (keluarVal === 0 && sVal > 0) {
-              keluarVal = sVal;
-            }
             const diff = Math.round((keluarVal - sVal) * 10) / 10;
             const blendKeys = Object.keys(matchedSetoran.detailBlend || {});
             const tujuanDesc = blendKeys.map(bk => `${bk} (${matchedSetoran.detailBlend![bk]} Kg)`).join(', ');
@@ -2093,7 +2078,7 @@ export class GasService {
             return {
               ...m,
               keluar: keluarVal,
-              cek: diff === 0 ? true : m.cek,
+              cek: diff === 0 && keluarVal > 0 ? true : m.cek,
               setoranMatch: {
                 matched: true,
                 labelNetto: sVal,
@@ -2108,41 +2093,34 @@ export class GasService {
           return m;
         });
 
-        // Pastikan entri sah dari INTEGRASI DATA SETORAN CENGKEH (misal 27 Okt 2026: Manado Grade A 432 Kg, Manado Kode B 22 Kg) selalu hadir di mutasi
+        // Catat entri INTEGRASI DATA SETORAN CENGKEH yang belum tercatat di Sheet Mutasi Gudang secara terpisah
         setoranCengkehList.forEach(setItem => {
+          const val = Number(setItem.totalKg) || 0;
+          if (val <= 0) return;
           const key = setItem.nama + '_' + (setItem.tanggal || '');
           if (matchedSetoranCengkehSet.has(key)) return;
           const cleanN = setItem.nama.replace(/[^A-Z0-9]/g, '');
+          const sDateKey = getTanggalKey(setItem.tanggal);
           const alreadyExists = fullyEnrichedMutasi.some(m => {
             const mDateKey = getTanggalKey(m.tanggal);
-            const sDateKey = getTanggalKey(setItem.tanggal);
-            return mDateKey === sDateKey && this.isCengkehMaterialMatch(setItem.nama, m.kode) && isSetoran(m.jenisMutasi);
+            return !!(mDateKey && sDateKey) && mDateKey === sDateKey && this.isCengkehMaterialMatch(setItem.nama, m.kode) && isSetoran(m.jenisMutasi);
           });
 
-          if (!alreadyExists) {
+          if (!alreadyExists && isWithinOrAfterMutasiWindow(setItem.tanggal)) {
             matchedSetoranCengkehSet.add(key);
-            const val = setItem.totalKg;
             const blendKeys = Object.keys(setItem.detailBlend || {});
             const tujuanDesc = blendKeys.map(bk => `${bk} (${setItem.detailBlend![bk]} Kg)`).join(', ');
 
-            fullyEnrichedMutasi.unshift({
-              id: `cengkeh-setoran-${cleanN}-${(setItem.tanggal || '').substring(0, 10)}`,
-              tanggal: setItem.tanggal || '2026-10-27T00:00:00.000Z',
+            pendingReconciliation.push({
+              id: `pending-cengkeh-setoran-${cleanN}-${sDateKey || 'nodate'}`,
+              tanggal: normalizeDateToIso(setItem.tanggal, setItem.tanggal || ''),
               kode: setItem.nama,
               jenisMutasi: 'Pengeluaran Setoran',
-              masuk: 0,
-              keluar: val,
-              saldo: 0,
-              cek: true,
-              isSyntheticReconciliation: true,
-              setoranMatch: {
-                matched: true,
-                labelNetto: val,
-                selisih: 0,
-                sumber: setItem.sumber,
-                detailBlend: setItem.detailBlend,
-                tujuan: tujuanDesc || undefined
-              }
+              kategori: 'Setoran',
+              arah: 'keluar',
+              nilaiKg: val,
+              sumber: setItem.sumber || 'INTEGRASI DATA SETORAN CENGKEH',
+              keterangan: tujuanDesc || undefined
             });
           }
         });
@@ -2193,6 +2171,7 @@ export class GasService {
           };
         });
 
+        pendingReconciliation.sort((a, b) => getEpochTime(b.tanggal) - getEpochTime(a.tanggal));
         const cleanSaldoTotal = Math.round(enrichedCengkehKodeList.reduce((acc, kd) => acc + (Number(kd.saldo) || 0), 0) * 10) / 10;
         fullyEnrichedMutasi.sort((a, b) => new Date(b.tanggal || 0).getTime() - new Date(a.tanggal || 0).getTime());
         return {
@@ -2201,6 +2180,7 @@ export class GasService {
           kodeList: enrichedCengkehKodeList,
           jumlahKode: enrichedCengkehKodeList.length,
           mutasiTerbaru: fullyEnrichedMutasi.slice(0, 250),
+          pendingReconciliation,
           saldoSKTTotal: Math.round(totalCengkehSKT * 10) / 10,
           saldoSKMTotal: Math.round(totalCengkehSKM * 10) / 10
         };

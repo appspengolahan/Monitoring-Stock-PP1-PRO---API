@@ -151,6 +151,18 @@ export interface ReconciliationDisplayConfig {
   showSetoranCengkehSummary?: boolean;
 }
 
+export interface PendingReconciliationItem {
+  id: string;
+  tanggal: string | null;
+  kode: string;
+  jenisMutasi: string;
+  kategori: 'DHP' | 'Pengiriman' | 'Setoran' | 'Dryer';
+  arah: 'masuk' | 'keluar';
+  nilaiKg: number;
+  sumber: string;
+  keterangan?: string;
+}
+
 export interface KomoditasData {
   komoditas: string;
   satuan: string;
@@ -164,6 +176,7 @@ export interface KomoditasData {
   jumlahKode: number;
   kodeList: KodeItem[];
   mutasiTerbaru: MutasiItem[];
+  pendingReconciliation?: PendingReconciliationItem[];
   error?: string;
 }
 

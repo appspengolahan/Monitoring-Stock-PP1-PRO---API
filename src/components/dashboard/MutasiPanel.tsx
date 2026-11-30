@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { KomoditasData, MutasiItem, KategoriProduksi, ReconciliationDisplayConfig } from '../../types';
+import { KomoditasData, MutasiItem, KategoriProduksi, ReconciliationDisplayConfig, PendingReconciliationItem } from '../../types';
 import { 
   Search, 
   Calendar, 
@@ -82,6 +82,7 @@ export const MutasiPanel: React.FC<MutasiPanelProps> = React.memo(({
   const [showSetoranSection, setShowSetoranSection] = useState<boolean>(false);
   const [showCengkehDryerSection, setShowCengkehDryerSection] = useState<boolean>(false);
   const [showAllReconSection, setShowAllReconSection] = useState<boolean>(false);
+  const [showPendingReconSection, setShowPendingReconSection] = useState<boolean>(false);
   const [filterOnlyReconciled, setFilterOnlyReconciled] = useState<boolean>(false);
   // Pagination state (default 50 entries per page for instant render)
   const [pageSize, setPageSize] = useState<number | 'all'>(50);
@@ -162,6 +163,7 @@ export const MutasiPanel: React.FC<MutasiPanelProps> = React.memo(({
       k.kodeList?.forEach(kd => kodeMap.set(kd.nama, kd));
 
       k.mutasiTerbaru.forEach(m => {
+        if (GasService.isSyntheticReconciliationMutasi(m)) return;
         let kategoriProduksi: KategoriProduksi | undefined = undefined;
         let masukSKT = m.masukSKT;
         let keluarSKT = m.keluarSKT;
@@ -564,6 +566,40 @@ export const MutasiPanel: React.FC<MutasiPanelProps> = React.memo(({
   const currentFilteredReconciledCount = useMemo(() => {
     return filteredEntries.filter(e => !!(e.mutasi.dhpMatch || e.mutasi.setoranMatch || e.mutasi.bsppMatch || e.mutasi.pengirimanMatch)).length;
   }, [filteredEntries]);
+
+  // Daftar entri dari sheet pembanding (DHP / Pengiriman / Setoran / Dryer) yang BELUM tercatat di Sheet Mutasi Gudang
+  // Dipisahkan secara ketat agar tidak mencemari tabel Mutasi Gudang maupun badge Match palsu
+  const filteredPendingReconciliation = useMemo(() => {
+    const items: Array<PendingReconciliationItem & { komoditas: string; _dateKey: string; _epoch: number }> = [];
+    data.forEach(k => {
+      if (filterKomoditas !== 'all' && k.komoditas !== filterKomoditas) return;
+      (k.pendingReconciliation || []).forEach(p => {
+        if (!p || (Number(p.nilaiKg) || 0) <= 0) return;
+        if (filterKode !== 'all' && p.kode !== filterKode) return;
+        const _dateKey = getTanggalKey(p.tanggal);
+        if (filterFrom && _dateKey && _dateKey < filterFrom) return;
+        if (filterTo && _dateKey && _dateKey > filterTo) return;
+        if ((filterFrom || filterTo) && !_dateKey) return;
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase();
+          const matchText =
+            (p.kode || '').toLowerCase().includes(q) ||
+            (p.jenisMutasi || '').toLowerCase().includes(q) ||
+            (p.sumber || '').toLowerCase().includes(q) ||
+            k.komoditas.toLowerCase().includes(q) ||
+            formatTanggalIndo(p.tanggal || '').toLowerCase().includes(q);
+          if (!matchText) return;
+        }
+        items.push({
+          ...p,
+          komoditas: k.komoditas,
+          _dateKey,
+          _epoch: getEpochTime(p.tanggal)
+        });
+      });
+    });
+    return items.sort((a, b) => b._epoch - a._epoch);
+  }, [data, filterKomoditas, filterKode, filterFrom, filterTo, searchQuery]);
 
   // Daftar pilihan komoditas/bahan yang memiliki entri rekonsiliasi
   const modalBahanOptions = useMemo(() => {
@@ -1989,6 +2025,82 @@ export const MutasiPanel: React.FC<MutasiPanelProps> = React.memo(({
 
 
 
+
+      {/* Peringatan Audit Terpisah: Data Sheet Pembanding yang Belum Tercatat di Sheet Mutasi Gudang */}
+      {filteredPendingReconciliation.length > 0 && (
+        <div className="bg-amber-50/90 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800/60 px-4 py-2.5 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <div className="text-xs text-amber-950 dark:text-amber-100 leading-snug">
+                <span className="font-bold">
+                  {filteredPendingReconciliation.length} data di sheet pembanding (DHP / Pengiriman / Setoran) belum tercatat di Sheet Mutasi Gudang
+                </span>
+                <span className="hidden sm:inline text-amber-800 dark:text-amber-300/90 ml-1.5">
+                  — dipisahkan dari tabel mutasi utama dan tidak dihitung Match sampai diinput di kartu stok gudang.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowPendingReconSection(v => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold bg-amber-100 hover:bg-amber-200 dark:bg-amber-900/60 dark:hover:bg-amber-900 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700 transition-colors cursor-pointer shrink-0"
+            >
+              <span>{showPendingReconSection ? 'Tutup Rincian' : 'Lihat Rincian'}</span>
+              {showPendingReconSection ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+
+          {showPendingReconSection && (
+            <div className="mt-2.5 overflow-x-auto rounded-lg border border-amber-200/90 dark:border-amber-800/60 bg-white dark:bg-slate-900/90">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-amber-100/70 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/60 text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                    <th className="py-2 px-2.5">Tanggal</th>
+                    <th className="py-2 px-2.5">Bahan</th>
+                    <th className="py-2 px-2.5">Kode / Grade</th>
+                    <th className="py-2 px-2.5">Transaksi &amp; Sumber Sheet</th>
+                    <th className="py-2 px-2.5 text-right">Nilai Sheet (Kg)</th>
+                    <th className="py-2 px-2.5 text-center">Status Audit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-amber-100 dark:divide-slate-800">
+                  {filteredPendingReconciliation.map(item => (
+                    <tr key={item.id} className="hover:bg-amber-50/50 dark:hover:bg-slate-800/50">
+                      <td className="py-1.5 px-2.5 whitespace-nowrap text-slate-700 dark:text-slate-300 font-medium text-[11px]">
+                        {formatTanggalIndo(item.tanggal || '')}
+                      </td>
+                      <td className="py-1.5 px-2.5 whitespace-nowrap text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                        {item.komoditas}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-bold text-slate-900 dark:text-slate-100 text-[11px]">
+                        {item.kode}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-[11px] text-slate-700 dark:text-slate-300">
+                        <span className="font-medium">{item.jenisMutasi}</span>
+                        <span className="ml-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          ({item.sumber}{item.keterangan ? ` · ${item.keterangan}` : ''})
+                        </span>
+                      </td>
+                      <td className={`py-1.5 px-2.5 text-right font-mono font-semibold text-[11px] tabular-nums ${
+                        item.arah === 'masuk' ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'
+                      }`}>
+                        {item.arah === 'masuk' ? '+' : '-'}{formatNumber(item.nilaiKg)}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-center">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200 border border-amber-300 dark:border-amber-700 whitespace-nowrap">
+                          <AlertCircle className="w-2.5 h-2.5" />
+                          <span>Belum Diinput Gudang</span>
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Table Data - Dynamic proportional columns, fits viewport completely */}
       <div id="mutasi-table-section" className="overflow-x-auto w-full">
