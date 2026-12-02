@@ -52,8 +52,11 @@ var SINKRONISASI_CONFIG = {
     sourceSpreadsheetId: "1SQO6MMyCX9WRlT8Nk-cpu1in7UbkY90uPPVX2P5F_IA",
     sourceSheetName: "REKAP BSPP",
     sourceRange: "E:M",
+    dailySetoranSpreadsheetId: "1bnrs6Mqx2zU4TZhlJ61JF-VyhKFoajEWDwgn_o9B3EA", // Kertas Kerja Harian BSPP SETORAN
+    dailySetoranSheetName: "BSPP SETORAN",
     suhuSpreadsheetId: "1ofl3ja4d5QRbbxFAsQYS6Xq-19KUNpbpkbcXIAa26Wg", // Sheet Mecah L8
     suhuDefault: 31.7, // Suhu Lantai 2 Cell L8
+    isAccumulativeDaily: true, // Anti-Wipe Guard: data historis di Hub tidak akan pernah terhapus meski sumber harian kosong
     warnaHeader: "#78350f" // Cokelat Amber Pekat
   },
 
@@ -481,8 +484,8 @@ function syncCommodityDataBatch_(targetSs, cfg, fetchFunction) {
 
     if (!sourceItems || sourceItems.length === 0) {
       if (cfg.isAccumulativeDaily) {
-        // Tab akumulasi harian (seperti Blend): jangan hapus rekaman historis di database pusat jika hari ini belum ada transaksi di C8:J14
-        return "ℹ️ " + cfg.nama + ": 0 data baru. Tidak ada varian di C8:J14 yang memenuhi syarat (Kolom F, G, dan I harus bernilai > 0). Data tersimpan sebelumnya tetap aman.";
+        // Tab akumulasi harian (Blend & Rajang II): jangan hapus rekaman historis di database pusat jika sumber harian kosong
+        return "ℹ️ " + cfg.nama + ": 0 data baru. " + (noticeMsg ? noticeMsg + " " : "") + "Data tersimpan sebelumnya tetap aman.";
       }
       // Jika data sumber kosong (misal data dummy telah dihapus di sheet sumber master seperti Rajang I), bersihkan baris data di sheet tujuan
       if (sheet.getLastRow() > 1) {
@@ -780,6 +783,12 @@ function fetchCengkehSourceData_(cfg) {
 }
 
 function fetchRajangIISourceData_(cfg) {
+  var items = [];
+  var seenKeys = {};
+
+  // --------------------------------------------------------------------------
+  // SUMBER A (HISTORIS): Spreadsheet Rekap Lama (REKAP BSPP & INPUT MANUAL)
+  // --------------------------------------------------------------------------
   try {
     var ss = SpreadsheetApp.openById(cfg.sourceSpreadsheetId);
     var sh = ss.getSheetByName(cfg.sourceSheetName);
@@ -787,17 +796,14 @@ function fetchRajangIISourceData_(cfg) {
     var sheetsToScan = [];
     if (sh) sheetsToScan.push(sh);
 
-    // Scan tab lain jika ada tab bulanan seperti OKTOBER, OKTOBER 2026, BSPP OKTOBER, dll.
+    // Scan tab lain jika ada tab bulanan seperti SEPTEMBER, OKTOBER, NOVEMBER, DESEMBER, INPUT MANUAL, dll.
     for (var s = 0; s < allSheets.length; s++) {
       var sName = allSheets[s].getName().trim();
       if (sh && sName.toLowerCase() === cfg.sourceSheetName.toLowerCase()) continue;
-      if (/okt|oct|rekap.*bspp|bspp.*rajang|mutasi.*2026/i.test(sName)) {
+      if (/sep|okt|oct|nov|nop|des|dec|rekap.*bspp|bspp.*rajang|mutasi.*2026/i.test(sName)) {
         sheetsToScan.push(allSheets[s]);
       }
     }
-
-    var items = [];
-    var seenKeys = {};
 
     sheetsToScan.forEach(function(targetSheet) {
       try {
@@ -815,7 +821,7 @@ function fetchRajangIISourceData_(cfg) {
           if (netto <= 0 && timbang <= 0) continue;
 
           var iso = parseIndonesianDateStringToIso_(rawTgl);
-          if (!iso) continue;
+          if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) continue;
 
           var jenisStr = String(rawJenis || "").trim();
           if (!jenisStr || jenisStr.toUpperCase() === "FALSE") continue;
@@ -855,12 +861,126 @@ function fetchRajangIISourceData_(cfg) {
         Logger.log("Error scan tab " + targetSheet.getName() + ": " + errSheet.message);
       }
     });
-
-    return items;
-  } catch (e) {
-    Logger.log("Error fetch Rajang II: " + e.message);
-    return [];
+  } catch (eHist) {
+    Logger.log("Error fetch Rajang II Historis: " + eHist.message);
   }
+
+  // --------------------------------------------------------------------------
+  // SUMBER B (HARIAN AKUMULATIF): Kertas Kerja BSPP SETORAN
+  // ID: 1bnrs6Mqx2zU4TZhlJ61JF-VyhKFoajEWDwgn_o9B3EA | Tab: BSPP SETORAN
+  // Kolom B=Jenis, F=Tanggal, H=Label Netto, J=Timbang Ulang, K=Selisih Kg, M=Status
+  // --------------------------------------------------------------------------
+  if (cfg.dailySetoranSpreadsheetId) {
+    try {
+      var ssDaily = SpreadsheetApp.openById(cfg.dailySetoranSpreadsheetId);
+      var shDaily = ssDaily.getSheetByName(cfg.dailySetoranSheetName || "BSPP SETORAN");
+      if (shDaily) {
+        var dailyVals = shDaily.getRange("A1:O50").getValues();
+
+        // Deteksi tanggal fallback dari header baris 1-5 (misal: "Hari / Tanggal  :    Rabu, 02 Des 2026")
+        var headerIsoDate = "";
+        for (var h = 0; h < Math.min(5, dailyVals.length); h++) {
+          var headerText = String(dailyVals[h][1] || "").trim();
+          if (/hari\s*\/\s*tanggal/i.test(headerText)) {
+            var afterColon = headerText.indexOf(":") !== -1 ? headerText.split(":").slice(1).join(":").trim() : headerText;
+            var parsedHdr = parseIndonesianDateStringToIso_(afterColon);
+            if (/^\d{4}-\d{2}-\d{2}$/.test(parsedHdr)) {
+              var hdrYr = parseInt(parsedHdr.substring(0, 4), 10);
+              if (hdrYr >= 2025 && hdrYr <= 2030) {
+                headerIsoDate = parsedHdr;
+                break;
+              }
+            }
+          }
+        }
+
+        // Baca baris data mulai baris 6 (index 5) sampai sebelum baris total/tanda tangan
+        for (var d = 5; d < dailyVals.length; d++) {
+          var dr = dailyVals[d];
+          var dJenis = String(dr[1] || "").trim(); // Kolom B: Nama Stock Bahan
+          if (!dJenis) continue;
+
+          var dUpper = dJenis.toUpperCase();
+          // Hentikan / lewati baris rekap total & tanda tangan
+          if (
+            /^\d+\s+JENIS\b/i.test(dUpper) ||
+            dUpper.indexOf("JENIS TEMBAKAU") !== -1 ||
+            dUpper.indexOf("NAMA STOCK") !== -1 ||
+            dUpper.indexOf("RINCIAN") !== -1 ||
+            dUpper.indexOf("KERTAS KERJA") !== -1 ||
+            dUpper.indexOf("HARI / TANGGAL") !== -1 ||
+            dUpper.indexOf("DIBUAT") !== -1 ||
+            dUpper.indexOf("DIPERIKSA") !== -1 ||
+            dUpper.indexOf("MANDOR") !== -1 ||
+            dUpper.indexOf("CHECKING") !== -1 ||
+            dUpper.indexOf("TANGGAL :") !== -1 ||
+            dUpper === "TOTAL" ||
+            dUpper === "JUMLAH" ||
+            dUpper === "FALSE"
+          ) {
+            continue;
+          }
+
+          var rawDNetto = dr[7];   // Kolom H: Label Netto (Kg)
+          var rawDTimbang = dr[9]; // Kolom J: Timbang Ulang (Kg)
+          if (rawDNetto === false || String(rawDNetto || "").toUpperCase().trim() === "FALSE") continue;
+          if (rawDTimbang === false || String(rawDTimbang || "").toUpperCase().trim() === "FALSE") continue;
+
+          var dNetto = Math.round(parseIndonesianNumber_(rawDNetto, 0) * 10) / 10;
+          var dTimbang = Math.round(parseIndonesianNumber_(rawDTimbang, 0) * 10) / 10;
+          // Syarat mutlak: keduanya harus terisi riil > 0 agar tidak memasukkan baris kosong
+          if (dNetto <= 0 || dTimbang <= 0) continue;
+
+          // Tanggal baris (Kolom F) dengan fallback tanggal header lembar kerja
+          var dIso = parseIndonesianDateStringToIso_(dr[5]);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dIso)) {
+            dIso = headerIsoDate;
+          }
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dIso)) continue;
+          var dYr = parseInt(dIso.substring(0, 4), 10);
+          if (dYr < 2025 || dYr > 2030) continue;
+
+          var dKey = dIso + "_" + dJenis.toUpperCase() + "_" + dNetto;
+          if (seenKeys[dKey]) continue;
+          seenKeys[dKey] = true;
+
+          // Selisih Kg (Kolom K): Timbang Ulang - Label Netto
+          var rawDSelisih = dr[10];
+          var dSelisihKg = (rawDSelisih !== "" && rawDSelisih !== null && rawDSelisih !== undefined && String(rawDSelisih).toUpperCase() !== "FALSE")
+            ? Math.round(parseIndonesianNumber_(rawDSelisih, dTimbang - dNetto) * 10) / 10
+            : Math.round((dTimbang - dNetto) * 10) / 10;
+
+          // Rasio desimal persentase standar format "0.00%" di BSPP Center Hub
+          var dSelisihPersen = dNetto > 0 ? Math.abs(dSelisihKg) / dNetto : 0;
+
+          var dStatus = String(dr[12] || "").trim(); // Kolom M: Status
+          if (!dStatus || dStatus.toUpperCase() === "FALSE") {
+            if (dSelisihKg < -0.001) dStatus = "Selisih Kurang";
+            else if (dSelisihKg > 0.001) dStatus = "Selisih Lebih";
+            else dStatus = "Tanpa Selisih";
+          }
+
+          items.push({
+            tanggal: dIso,
+            jenis: dJenis,
+            labelNetto: dNetto,
+            timbangUlang: dTimbang,
+            selisihKg: dSelisihKg,
+            selisihPersen: dSelisihPersen,
+            status: dStatus,
+            suhu: cfg.suhuDefault || 31.7
+          });
+        }
+      }
+    } catch (eDaily) {
+      Logger.log("Error fetch Rajang II Harian (BSPP SETORAN): " + eDaily.message);
+    }
+  }
+
+  return {
+    items: items,
+    notice: items.length === 0 ? "Tidak ada baris Rajang II yang terbaca dari Rekap maupun BSPP SETORAN." : ""
+  };
 }
 
 function fetchRajangISourceData_(cfg) {
