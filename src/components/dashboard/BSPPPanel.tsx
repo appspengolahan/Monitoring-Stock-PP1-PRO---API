@@ -170,7 +170,7 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
       else tanpa++;
     });
 
-    const totalSelisihKg = (isBlend || isRajangI) ? (sumTimbang - sumLabel) : (sumLabel - sumTimbang);
+    const totalSelisihKg = isTobacco ? (sumTimbang - sumLabel) : (sumLabel - sumTimbang);
     const totalSelisihPersen = sumLabel > 0 ? (totalSelisihKg / sumLabel) * 100 : 0;
 
     return {
@@ -183,7 +183,7 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
       kurang,
       tanpa
     };
-  }, [filteredEntries]);
+  }, [filteredEntries, isTobacco]);
 
   // Palette colors for distinct varieties (matching reference chart)
   const LINE_COLORS = [

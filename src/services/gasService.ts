@@ -36,6 +36,7 @@ export class GasService {
   private static lastReconSuccessAt: number = 0;
   private static bsppHubInFlightPromise: Promise<BSPPData[]> | null = null;
   private static lastBsppHubSuccessAt: number = 0;
+  private static memoryBsppCache: BSPPData[] | null = null;
   private static readonly BSPP_CENTER_HUB_SHEET_ID = '1Qm3dLQaKpnwCRuIaGxR2UmVxV1MdxbTFvTVnnrRwoK8';
   private static readonly DUMMY_BSPP_BLEND_NAMES = new Set([
     'Blend A-101',
@@ -3345,7 +3346,8 @@ export class GasService {
 
     try {
       const url = `https://docs.google.com/spreadsheets/d/${this.BSPP_CENTER_HUB_SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}${bustCache ? `&_t=${Date.now()}` : ''}`;
-      const res = await this.fetchWithTimeout(url, 15000);
+      const timeoutMs = index === 1 ? 25000 : 18000;
+      const res = await this.fetchWithTimeout(url, timeoutMs);
       const rawText = typeof res === 'string' ? res : '';
       if (!rawText || rawText.length < 30 || rawText.trim().startsWith('<')) {
         return [];
@@ -3376,7 +3378,10 @@ export class GasService {
         if (labelNetto <= 0 && timbangUlang <= 0) continue;
 
         const diffTimbangMinusLabel = Math.round((timbangUlang - labelNetto) * 100) / 100;
-        const selisihKg = (index === 0 || index === 1)
+        // Konvensi BSPP CENTER HUB:
+        // - Cengkeh (index 0): Label Netto - Timbang Ulang (susut bernilai positif)
+        // - Rajang II (1), Tembakau Blend (2), Rajang I (3): Timbang Ulang - Label Netto (Lebih +, Kurang -)
+        const selisihKg = index === 0
           ? Math.round((labelNetto - timbangUlang) * 100) / 100
           : diffTimbangMinusLabel;
 
@@ -3429,29 +3434,29 @@ export class GasService {
 
     this.bsppHubInFlightPromise = (async () => {
       try {
-        const [blendEntries, rajangIEntries] = await Promise.all([
+        // Single Source of Truth: tarik seluruh 4 komoditas BSPP langsung dari BSPP CENTER HUB
+        const [cengkehEntries, rajangIIEntries, blendEntries, rajangIEntries] = await Promise.all([
+          this.fetchBSPPDirectFromHub(0, force),
+          this.fetchBSPPDirectFromHub(1, force),
           this.fetchBSPPDirectFromHub(2, force),
           this.fetchBSPPDirectFromHub(3, force)
         ]);
         const currentList = [...this.getCachedBSPP()];
+        const hubBatch: Array<{ idx: number; entries: BSPPEntry[]; dummySet?: Set<string> }> = [
+          { idx: 0, entries: cengkehEntries },
+          { idx: 1, entries: rajangIIEntries },
+          { idx: 2, entries: blendEntries, dummySet: this.DUMMY_BSPP_BLEND_NAMES },
+          { idx: 3, entries: rajangIEntries, dummySet: this.DUMMY_BSPP_RAJANG_I_NAMES }
+        ];
         let changed = false;
 
-        if (blendEntries.length > 0 && currentList[2]) {
-          currentList[2] = this.summarizeBSPPBlock(
-            currentList[2],
-            blendEntries,
-            this.DUMMY_BSPP_BLEND_NAMES
-          );
-          changed = true;
-        }
-        if (rajangIEntries.length > 0 && currentList[3]) {
-          currentList[3] = this.summarizeBSPPBlock(
-            currentList[3],
-            rajangIEntries,
-            this.DUMMY_BSPP_RAJANG_I_NAMES
-          );
-          changed = true;
-        }
+        hubBatch.forEach(({ idx, entries, dummySet }) => {
+          // Anti-Overwrite Guard: hanya timpa jika Hub mengembalikan data valid (> 0 baris)
+          if (entries.length > 0 && currentList[idx]) {
+            currentList[idx] = this.summarizeBSPPBlock(currentList[idx], entries, dummySet);
+            changed = true;
+          }
+        });
 
         if (changed) {
           this.saveCachedBSPP(currentList);
@@ -3473,21 +3478,18 @@ export class GasService {
     const enrichBSPP = (list: BSPPData[]): BSPPData[] => {
       let result = [...list];
 
-      // 1. Bersihkan entri dummy lawas & pastikan Tembakau Blend memakai data riil terbaru (BSPP CENTER HUB)
+      // 1. Bersihkan entri dummy lawas Tembakau Blend (tanpa menyuntikkan fallback statis bila data riil sudah ada)
       const blendIndex = result.findIndex(b => (b.nama || '').toLowerCase().includes('blend'));
       if (blendIndex === -1) {
         result.push(this.DEFAULT_BLEND_BSPP);
       } else {
         const blend = result[blendIndex];
         const cleanExisting = (blend.entries || []).filter(e => !this.DUMMY_BSPP_BLEND_NAMES.has((e.jenis || '').trim()));
-        const hasNovReal = cleanExisting.some(e => (e.tanggal || '').startsWith('2026-11'));
-        const combined = hasNovReal
-          ? cleanExisting
-          : [...this.DEFAULT_BLEND_BSPP.entries, ...cleanExisting];
+        const combined = cleanExisting.length > 0 ? cleanExisting : this.DEFAULT_BLEND_BSPP.entries;
         result[blendIndex] = this.summarizeBSPPBlock(blend, combined, this.DUMMY_BSPP_BLEND_NAMES);
       }
 
-      // 2. Bersihkan entri dummy lawas & pastikan Tembakau & Krosok (Rajang I) memakai data riil terbaru (BSPP CENTER HUB)
+      // 2. Bersihkan entri dummy lawas Tembakau & Krosok (Rajang I)
       const rajangIIndex = result.findIndex(b => {
         const n = (b.nama || '').toLowerCase();
         return (n.includes('rajang i') && !n.includes('rajang ii')) || n.includes('rajang 1');
@@ -3501,32 +3503,8 @@ export class GasService {
         result[rajangIIndex] = this.summarizeBSPPBlock(rj1, combined, this.DUMMY_BSPP_RAJANG_I_NAMES);
       }
 
-      // 3. Pastikan Tembakau & Krosok (Rajang II) memiliki data transaksi November 2026
-      const rj2Index = result.findIndex(b => {
-        const n = (b.nama || '').toLowerCase();
-        return n.includes('rajang ii') || (n.includes('tembakau') && !n.includes('blend') && !n.includes('cengkeh') && !n.includes('rajang i'));
-      });
-      if (rj2Index !== -1) {
-        const rj2 = result[rj2Index];
-        const hasNov = (rj2.entries || []).some(e => (e.tanggal || '').startsWith('2026-11'));
-        if (!hasNov) {
-          const initRj2 = INITIAL_BSPP_DATA.find(b => (b.nama || '').toLowerCase().includes('rajang ii'));
-          if (initRj2 && initRj2.entries) {
-            const novEntries = initRj2.entries.filter(e => (e.tanggal || '').startsWith('2026-11'));
-            if (novEntries.length > 0) {
-              const combined = [...novEntries, ...(rj2.entries || [])];
-              result[rj2Index] = {
-                ...rj2,
-                entries: combined,
-                jumlahEntri: combined.length,
-                totalLebih: combined.filter(e => e.status === 'Selisih Lebih').length,
-                totalKurang: combined.filter(e => e.status === 'Selisih Kurang').length,
-                totalTanpa: combined.filter(e => e.status === 'Sesuai / Pas').length,
-              };
-            }
-          }
-        }
-      }
+      // Catatan Audit Ketat: TIDAK lagi menempelkan data statis 10-11 Nov 2026 dari mockData ke Rajang II
+      // agar tanggal terbaru di Web App selalu jujur mencerminkan data aktual di BSPP CENTER HUB.
 
       return result.map(b => {
         const nameLower = (b.nama || '').toLowerCase();
@@ -3556,6 +3534,10 @@ export class GasService {
       });
     };
 
+    if (this.memoryBsppCache && this.memoryBsppCache.length > 0) {
+      return enrichBSPP(this.memoryBsppCache);
+    }
+
     if (typeof localStorage === 'undefined') return enrichBSPP(INITIAL_BSPP_DATA);
     const cached = localStorage.getItem(STORAGE_KEYS.BSPP);
     if (cached) {
@@ -3563,8 +3545,7 @@ export class GasService {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed) && parsed.length > 0) {
           const enriched = enrichBSPP(parsed);
-          // Simpan kembali data yang sudah diperkaya agar cache konsisten
-          this.saveCachedBSPP(enriched);
+          this.memoryBsppCache = enriched;
           return enriched;
         }
       } catch (e) {
@@ -3578,8 +3559,24 @@ export class GasService {
 
   public static saveCachedBSPP(data: BSPPData[]): void {
     if (!Array.isArray(data) || data.length === 0) return;
+    // Simpan salinan penuh di memori agar dataset besar (8.500+ baris Rajang II) selalu utuh selama sesi berjalan
+    this.memoryBsppCache = data;
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(STORAGE_KEYS.BSPP, JSON.stringify(data));
+      try {
+        localStorage.setItem(STORAGE_KEYS.BSPP, JSON.stringify(data));
+      } catch (err) {
+        // QuotaExceededError guard: simpan versi terbaru (maks 1.500 entri/bahan) di localStorage
+        // sambil mempertahankan 100% dataset lengkap di memoryBsppCache agar tidak mengganggu cache menu lain
+        try {
+          const compact = data.map(b => ({
+            ...b,
+            entries: Array.isArray(b.entries) ? b.entries.slice(0, 1500) : []
+          }));
+          localStorage.setItem(STORAGE_KEYS.BSPP, JSON.stringify(compact));
+        } catch (err2) {
+          console.warn('saveCachedBSPP localStorage quota fallback:', err2);
+        }
+      }
     }
   }
 
@@ -6732,36 +6729,21 @@ export class GasService {
         }
       });
 
-      // Launch 4 BSPP in parallel stream (Cengkeh & Rajang II via GAS + Hub fallback; Blend & Rajang I direct from BSPP CENTER HUB)
+      // Launch 4 BSPP in parallel stream (Single Source of Truth langsung dari BSPP CENTER HUB)
       const bsppCommodityKeys = ['CENGKEH', 'RAJANG_II', 'BLEND', 'RAJANG_I'];
       const bsppPromises = [0, 1, 2, 3].map(async (b) => {
         const key = bsppCommodityKeys[b];
         try {
-          if (b === 2 || b === 3) {
-            if (this.bsppHubInFlightPromise) {
-              await this.bsppHubInFlightPromise.catch(() => []);
-            }
-            if ((Date.now() - this.lastBsppHubSuccessAt) < 15000) {
-              return { index: b, key, data: null };
-            }
-            const hubEntries = await this.fetchBSPPDirectFromHub(b, false);
-            return { index: b, key, data: hubEntries.length > 0 ? { entries: hubEntries, fromHub: true } : null };
+          if (this.bsppHubInFlightPromise) {
+            await this.bsppHubInFlightPromise.catch(() => []);
           }
-          const bUrl = `${this.gasUrl}?action=getBSPPData&index=${b}&t=${Date.now()}`;
-          const bRes = await this.fetchWithTimeout(bUrl, 18000);
-          const bData = (bRes && bRes.data) || bRes;
-          const hasGasRecords = bData && ((Array.isArray(bData.records) && bData.records.length > 0) || (Array.isArray(bData.entries) && bData.entries.length > 0));
-          if (!hasGasRecords && b === 0) {
-            const hubEntries = await this.fetchBSPPDirectFromHub(0, false);
-            if (hubEntries.length > 0) return { index: b, key, data: { entries: hubEntries, fromHub: true } };
+          if ((Date.now() - this.lastBsppHubSuccessAt) < 15000) {
+            return { index: b, key, data: null };
           }
-          return { index: b, key, data: bData };
+          const hubEntries = await this.fetchBSPPDirectFromHub(b, false);
+          return { index: b, key, data: hubEntries.length > 0 ? { entries: hubEntries, fromHub: true } : null };
         } catch (err) {
-          console.warn(`Sinkronisasi BSPP index ${b} (${bsppCommodityKeys[b]}) dilewati:`, err);
-          if (b === 0) {
-            const hubEntries = await this.fetchBSPPDirectFromHub(0, false).catch(() => []);
-            if (hubEntries.length > 0) return { index: b, key, data: { entries: hubEntries, fromHub: true } };
-          }
+          console.warn(`Sinkronisasi BSPP Hub index ${b} (${bsppCommodityKeys[b]}) dilewati:`, err);
           return { index: b, key: bsppCommodityKeys[b], data: null };
         }
       });
@@ -6950,11 +6932,11 @@ export class GasService {
       let bsppUpdatedCount = 0;
 
       bsppResults.forEach((res) => {
-        if (res.status === 'fulfilled' && res.value?.data && !res.value.data.error && !res.value.data.fallback && res.value.data.ok !== false) {
+        if (res.status === 'fulfilled' && res.value?.data) {
           const rawData = res.value.data;
           const idx = res.value.index;
 
-          if (rawData && rawData.fromHub && Array.isArray(rawData.entries)) {
+          if (rawData.fromHub && Array.isArray(rawData.entries)) {
             const prevEntries = currentBsppList[idx]?.entries || [];
             if (rawData.entries.length === 0 && prevEntries.length > 0) return;
             if (currentBsppList[idx]) {
@@ -6964,62 +6946,9 @@ export class GasService {
                   ? this.DUMMY_BSPP_RAJANG_I_NAMES
                   : undefined;
               currentBsppList[idx] = this.summarizeBSPPBlock(currentBsppList[idx], rawData.entries, dummySet);
-              if (idx === 2 || idx === 3) this.lastBsppHubSuccessAt = Date.now();
+              this.lastBsppHubSuccessAt = Date.now();
               bsppUpdatedCount++;
             }
-          } else if (rawData && Array.isArray(rawData.records)) {
-            const prevEntries = currentBsppList[idx]?.entries || [];
-            if (rawData.records.length === 0 && prevEntries.length > 0) {
-              return; // Anti-Overwrite Guard: jangan timpa cache BSPP valid dengan records kosong
-            }
-            const mappedEntries: BSPPEntry[] = rawData.records.map((r: any) => ({
-              tanggal: r.tanggal ? (r.tanggal.includes('T') ? r.tanggal : `${r.tanggal}T00:00:00.000Z`) : '',
-              jenis: r.jenis || '',
-              labelNetto: Number(r.labelNetto) || 0,
-              timbangUlang: Number(r.timbangUlang) || 0,
-              selisihKg: Number(r.selisihKg) || 0,
-              selisihPersen: Math.abs(Number(r.selisihPersen) || 0) * (Math.abs(Number(r.selisihPersen) || 0) <= 1 ? 100 : 1),
-              status: r.status || (Number(r.selisihKg) > 0 ? 'Selisih Lebih' : Number(r.selisihKg) < 0 ? 'Selisih Kurang' : 'Tanpa Selisih')
-            }));
-
-            const jenisSet = new Set<string>();
-            mappedEntries.forEach(e => { if (e.jenis) jenisSet.add(e.jenis); });
-
-            if (currentBsppList[idx]) {
-              const prevNovEntries = prevEntries.filter(e => (e.tanggal || '').startsWith('2026-11'));
-              const newHasNov = mappedEntries.some(e => (e.tanggal || '').startsWith('2026-11'));
-              const mergedEntries = (!newHasNov && prevNovEntries.length > 0)
-                ? [...prevNovEntries, ...mappedEntries]
-                : mappedEntries;
-
-              currentBsppList[idx] = {
-                ...currentBsppList[idx],
-                entries: mergedEntries,
-                jumlahEntri: mergedEntries.length,
-                jenisList: Array.from(jenisSet),
-                totalLebih: mergedEntries.filter(e => e.status.includes('Lebih')).length,
-                totalKurang: mergedEntries.filter(e => e.status.includes('Kurang')).length,
-                totalTanpa: mergedEntries.filter(e => !e.status.includes('Lebih') && !e.status.includes('Kurang')).length
-              };
-              bsppUpdatedCount++;
-            }
-          } else if (rawData && Array.isArray(rawData.entries)) {
-            const prevEntries = currentBsppList[idx]?.entries || [];
-            if (rawData.entries.length === 0 && prevEntries.length > 0) {
-              return; // Anti-Overwrite Guard
-            }
-            const prevNovEntries = prevEntries.filter(e => (e.tanggal || '').startsWith('2026-11'));
-            const newHasNov = rawData.entries.some((e: any) => (e.tanggal || '').startsWith('2026-11'));
-            const mergedEntries = (!newHasNov && prevNovEntries.length > 0)
-              ? [...prevNovEntries, ...rawData.entries]
-              : rawData.entries;
-
-            currentBsppList[idx] = {
-              ...rawData,
-              entries: mergedEntries,
-              jumlahEntri: mergedEntries.length
-            };
-            bsppUpdatedCount++;
           }
         }
       });
@@ -7088,29 +7017,14 @@ export class GasService {
         }
       });
 
-      // 2. Tarik 4 Datasheet Rekap BSPP secara paralel (Blend & Rajang I langsung dari BSPP CENTER HUB)
-      if (onProgress) onProgress('Menarik 4 Datasheet Rekap BSPP...', 55);
+      // 2. Tarik 4 Datasheet Rekap BSPP secara paralel (Single Source of Truth langsung dari BSPP CENTER HUB)
+      if (onProgress) onProgress('Menarik 4 Datasheet Rekap BSPP dari BSPP CENTER HUB...', 55);
       const bsppPromises = [0, 1, 2, 3].map(async (b) => {
         try {
-          if (b === 2 || b === 3) {
-            const hubEntries = await this.fetchBSPPDirectFromHub(b, true);
-            return { index: b, data: hubEntries.length > 0 ? { entries: hubEntries, fromHub: true } : null };
-          }
-          const bUrl = `${this.gasUrl}?action=getBSPPData&index=${b}&force=true&nocache=1&_t=${bustTimestamp}`;
-          const bRes = await this.fetchWithTimeout(bUrl, 20000);
-          const bData = (bRes && bRes.data) || bRes;
-          const hasGasRecords = bData && ((Array.isArray(bData.records) && bData.records.length > 0) || (Array.isArray(bData.entries) && bData.entries.length > 0));
-          if (!hasGasRecords && b === 0) {
-            const hubEntries = await this.fetchBSPPDirectFromHub(0, true);
-            if (hubEntries.length > 0) return { index: b, data: { entries: hubEntries, fromHub: true } };
-          }
-          return { index: b, data: bData };
+          const hubEntries = await this.fetchBSPPDirectFromHub(b, true);
+          return { index: b, data: hubEntries.length > 0 ? { entries: hubEntries, fromHub: true } : null };
         } catch (err) {
-          console.warn(`Force sync BSPP index ${b} dilewati:`, err);
-          if (b === 0) {
-            const hubEntries = await this.fetchBSPPDirectFromHub(0, true).catch(() => []);
-            if (hubEntries.length > 0) return { index: b, data: { entries: hubEntries, fromHub: true } };
-          }
+          console.warn(`Force sync BSPP Hub index ${b} dilewati:`, err);
           return { index: b, data: null };
         }
       });
@@ -7293,7 +7207,7 @@ export class GasService {
       let bsppUpdatedCount = 0;
 
       bsppResults.forEach((res) => {
-        if (res.status === 'fulfilled' && res.value?.data && !res.value.data.error && !res.value.data.fallback && res.value.data.ok !== false) {
+        if (res.status === 'fulfilled' && res.value?.data) {
           const bsppItem = res.value.data;
           const idx = res.value.index;
           const prevEntries = currentBsppList[idx]?.entries || [];
@@ -7306,45 +7220,9 @@ export class GasService {
                   ? this.DUMMY_BSPP_RAJANG_I_NAMES
                   : undefined;
               currentBsppList[idx] = this.summarizeBSPPBlock(currentBsppList[idx], bsppItem.entries, dummySet);
-              if (idx === 2 || idx === 3) this.lastBsppHubSuccessAt = Date.now();
+              this.lastBsppHubSuccessAt = Date.now();
               bsppUpdatedCount++;
             }
-          } else if (Array.isArray(bsppItem.records)) {
-            if (bsppItem.records.length === 0 && prevEntries.length > 0) return;
-            const mappedEntries: BSPPEntry[] = bsppItem.records.map((r: any) => ({
-              tanggal: r.tanggal ? (r.tanggal.includes('T') ? r.tanggal : `${r.tanggal}T00:00:00.000Z`) : '',
-              jenis: r.jenis || '',
-              labelNetto: Number(r.labelNetto) || 0,
-              timbangUlang: Number(r.timbangUlang) || 0,
-              selisihKg: Number(r.selisihKg) || 0,
-              selisihPersen: Math.abs(Number(r.selisihPersen) || 0) * (Math.abs(Number(r.selisihPersen) || 0) <= 1 ? 100 : 1),
-              status: r.status || (Number(r.selisihKg) > 0 ? 'Selisih Lebih' : Number(r.selisihKg) < 0 ? 'Selisih Kurang' : 'Tanpa Selisih')
-            }));
-            const prevNovEntries = prevEntries.filter(e => (e.tanggal || '').startsWith('2026-11'));
-            const newHasNov = mappedEntries.some(e => (e.tanggal || '').startsWith('2026-11'));
-            const mergedEntries = (!newHasNov && prevNovEntries.length > 0)
-              ? [...prevNovEntries, ...mappedEntries]
-              : mappedEntries;
-            currentBsppList[idx] = {
-              ...currentBsppList[idx],
-              entries: mergedEntries,
-              jumlahEntri: mergedEntries.length
-            };
-            bsppUpdatedCount++;
-          } else if (Array.isArray(bsppItem.entries)) {
-            if (bsppItem.entries.length === 0 && prevEntries.length > 0) return;
-            const prevNovEntries = prevEntries.filter(e => (e.tanggal || '').startsWith('2026-11'));
-            const newHasNov = bsppItem.entries.some((e: any) => (e.tanggal || '').startsWith('2026-11'));
-            const mergedEntries = (!newHasNov && prevNovEntries.length > 0)
-              ? [...prevNovEntries, ...bsppItem.entries]
-              : bsppItem.entries;
-
-            currentBsppList[idx] = {
-              ...bsppItem,
-              entries: mergedEntries,
-              jumlahEntri: mergedEntries.length
-            };
-            bsppUpdatedCount++;
           }
         }
       });
