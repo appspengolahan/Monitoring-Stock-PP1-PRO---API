@@ -5,6 +5,9 @@ import { SystemAuditReportData } from './systemAuditService';
 const APP_NAME = 'Monitoring Stock Persediaan - Divisi Produksi I PT Batu Karang';
 const PDF_FOOTER_TEXT = 'Divisi Produksi I - All Rights Reserved';
 
+export type PdfOrientation = 'portrait' | 'landscape';
+export type PdfPaperSize = 'a4' | 'f4';
+
 export interface PdfExportOptions {
   title: string;
   infoLines?: string[];
@@ -12,10 +15,215 @@ export interface PdfExportOptions {
   body: (string | number)[][];
   fileName?: string;
   action?: 'download' | 'print';
+  orientation?: PdfOrientation;
+  paperSize?: PdfPaperSize;
+  rightAlignColumnIndices?: number[];
+}
+
+function escapeHtmlForPrint(value: string | number): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function printTableDirect(
+  options: PdfExportOptions,
+  orientation: PdfOrientation,
+  paperSize: PdfPaperSize,
+  dicetakText: string
+): void {
+  const rightSet = new Set(options.rightAlignColumnIndices || []);
+  const pageSizeCss = paperSize === 'f4'
+    ? (orientation === 'portrait' ? '215mm 330mm' : '330mm 215mm')
+    : `A4 ${orientation}`;
+
+  const infoHtml = (options.infoLines || [])
+    .map(line => `<div class="info-line">${escapeHtmlForPrint(line)}</div>`)
+    .join('');
+
+  const headHtml = options.head
+    .map((h, idx) => `<th class="${rightSet.has(idx) ? 'num' : ''}">${escapeHtmlForPrint(h)}</th>`)
+    .join('');
+
+  const bodyHtml = options.body
+    .map(
+      row =>
+        `<tr>${row
+          .map(
+            (cell, idx) =>
+              `<td class="${rightSet.has(idx) ? 'num' : ''}">${escapeHtmlForPrint(cell)}</td>`
+          )
+          .join('')}</tr>`
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtmlForPrint(options.title)}</title>
+  <style>
+    @page {
+      size: ${pageSizeCss};
+      margin: 12mm 12mm 14mm 12mm;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .doc-title {
+      font-size: 14pt;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 3px 0;
+    }
+    .doc-subtitle {
+      font-size: 10.5pt;
+      color: #475569;
+      margin: 0 0 8px 0;
+    }
+    .info-block {
+      margin-bottom: 10px;
+    }
+    .info-line {
+      font-size: 8.5pt;
+      color: #64748b;
+      line-height: 1.45;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 8.5pt;
+    }
+    thead {
+      display: table-header-group;
+    }
+    tr {
+      page-break-inside: avoid;
+    }
+    th {
+      background-color: #185FA5;
+      color: #ffffff;
+      font-weight: 700;
+      text-align: left;
+      padding: 5px 6px;
+      border: 0.75px solid #cbd5e1;
+    }
+    td {
+      padding: 4.5px 6px;
+      border: 0.75px solid #cbd5e1;
+      color: #1e293b;
+      vertical-align: top;
+    }
+    tbody tr:nth-child(even) {
+      background-color: #f8fafc;
+    }
+    th.num, td.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .print-footer {
+      margin-top: 12px;
+      padding-top: 6px;
+      border-top: 0.75px solid #e2e8f0;
+      display: flex;
+      justify-content: space-between;
+      font-size: 7.5pt;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="doc-title">${escapeHtmlForPrint(APP_NAME)}</div>
+  <div class="doc-subtitle">${escapeHtmlForPrint(options.title)}</div>
+  ${infoHtml ? `<div class="info-block">${infoHtml}</div>` : ''}
+  <table>
+    <thead>
+      <tr>${headHtml}</tr>
+    </thead>
+    <tbody>
+      ${bodyHtml}
+    </tbody>
+  </table>
+  <div class="print-footer">
+    <span>${escapeHtmlForPrint(dicetakText)}</span>
+    <span>${escapeHtmlForPrint(PDF_FOOTER_TEXT)}</span>
+  </div>
+</body>
+</html>`;
+
+  const existingFrame = document.getElementById('stockpp1-direct-print-frame');
+  if (existingFrame && existingFrame.parentNode) {
+    existingFrame.parentNode.removeChild(existingFrame);
+  }
+
+  const iframe = document.createElement('iframe');
+  iframe.id = 'stockpp1-direct-print-frame';
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    }, 1000);
+  };
+
+  let hasPrinted = false;
+  const triggerPrint = () => {
+    if (hasPrinted) return;
+    hasPrinted = true;
+    const win = iframe.contentWindow;
+    if (!win) {
+      cleanup();
+      return;
+    }
+    try {
+      win.addEventListener('afterprint', cleanup, { once: true });
+      win.focus();
+      win.print();
+    } catch {
+      cleanup();
+    }
+  };
+
+  iframe.onload = () => {
+    setTimeout(triggerPrint, 120);
+  };
+  iframe.srcdoc = html;
+  document.body.appendChild(iframe);
 }
 
 export function exportToPdf(options: PdfExportOptions): void {
-  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  const orientation: PdfOrientation = options.orientation || 'landscape';
+  const paperSize: PdfPaperSize = options.paperSize || 'a4';
+  const dicetakText = 'Dicetak: ' + new Date().toLocaleString('id-ID', {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+
+  if (options.action === 'print') {
+    printTableDirect(options, orientation, paperSize, dicetakText);
+    return;
+  }
+
+  // F4 / Folio Indonesia = 215mm x 330mm (609.45pt x 935.43pt)
+  const format: string | [number, number] = paperSize === 'f4' ? [609.45, 935.43] : 'a4';
+  const doc = new jsPDF({ orientation, unit: 'pt', format });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
 
@@ -41,6 +249,11 @@ export function exportToPdf(options: PdfExportOptions): void {
     startY += 6;
   }
 
+  const columnStyles: Record<number, { halign: 'right' }> = {};
+  (options.rightAlignColumnIndices || []).forEach(idx => {
+    columnStyles[idx] = { halign: 'right' };
+  });
+
   // Render Table
   autoTable(doc, {
     head: [options.head],
@@ -59,6 +272,7 @@ export function exportToPdf(options: PdfExportOptions): void {
       fontStyle: 'bold',
       halign: 'left'
     },
+    columnStyles,
     alternateRowStyles: {
       fillColor: [248, 250, 252]
     },
@@ -66,10 +280,6 @@ export function exportToPdf(options: PdfExportOptions): void {
   });
 
   // Footer on Every Page (Standard Requirement)
-  const dicetakText = 'Dicetak: ' + new Date().toLocaleString('id-ID', {
-    dateStyle: 'medium',
-    timeStyle: 'short'
-  });
   const pageCount = (doc as any).internal.getNumberOfPages();
 
   for (let i = 1; i <= pageCount; i++) {
@@ -84,13 +294,7 @@ export function exportToPdf(options: PdfExportOptions): void {
   const cleanFileName = (options.fileName || `${APP_NAME} - ${options.title}`)
     .replace(/[\\/:*?"<>|]/g, '-') + '.pdf';
 
-  if (options.action === 'print') {
-    doc.autoPrint();
-    const blobUrl = doc.output('bloburl');
-    window.open(blobUrl, '_blank');
-  } else {
-    doc.save(cleanFileName);
-  }
+  doc.save(cleanFileName);
 }
 
 export function exportExecutiveReportPdf(title: string, reportMarkdown: string, fileName?: string): void {

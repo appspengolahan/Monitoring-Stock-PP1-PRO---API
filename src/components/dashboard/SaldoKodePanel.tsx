@@ -13,10 +13,12 @@ import {
   Sliders,
   Calculator,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  Printer,
+  X
 } from 'lucide-react';
 import { GasService } from '../../services/gasService';
-import { exportToPdf } from '../../services/pdfExport';
+import { exportToPdf, PdfOrientation, PdfPaperSize } from '../../services/pdfExport';
 import { SktSkmSettingsModal } from '../modals/SktSkmSettingsModal';
 import { formatTanggalIndo, getTodayKey, getTanggalKey } from '../../utils/dateUtils';
 import { KalkulatorEstimasiStock } from './KalkulatorEstimasiStock';
@@ -59,6 +61,9 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
   // Verifikasi snapshot historis langsung dari sheet (on-demand khusus untuk tanggal lama di luar jendela 15 mutasi terakhir)
   const [directSnapshotOverrides, setDirectSnapshotOverrides] = useState<Record<string, Record<string, number>>>({});
   const [isVerifyingHistorical, setIsVerifyingHistorical] = useState<boolean>(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
+  const [pdfOrientation, setPdfOrientation] = useState<PdfOrientation>('portrait');
+  const [pdfPaperSize, setPdfPaperSize] = useState<PdfPaperSize>('a4');
 
   // Listen to SKT/SKM config changes from anywhere in the app
   useEffect(() => {
@@ -286,8 +291,14 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
     });
   };
 
-  // Export PDF
-  const handleExportPdf = () => {
+  // Buka modal opsi Cetak & Export PDF (otomatis rekomendasikan orientasi sesuai jumlah kolom)
+  const openExportModal = () => {
+    setPdfOrientation(hasProduksiBreakdown && !isSnapshotMode ? 'landscape' : 'portrait');
+    setIsExportModalOpen(true);
+  };
+
+  // Export PDF atau Cetak Langsung sesuai orientasi & ukuran kertas pilihan user
+  const handleExportPdf = (action: 'download' | 'print') => {
     const title = isSnapshotMode
       ? `Saldo Persediaan Bahan PP1 (Snapshot per ${snapshotDate})`
       : hasProduksiBreakdown
@@ -299,6 +310,12 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
       : hasProduksiBreakdown
         ? ['BAHAN', 'KODE / GRADE', 'TIPE PRODUKSI', 'SKT (KG)', 'SKM (KG)', 'TOTAL (KG)']
         : ['BAHAN', 'KODE / GRADE', 'MUTASI TERAKHIR', 'SALDO TERKINI (KG)'];
+
+    const rightAlignColumnIndices: number[] = isSnapshotMode
+      ? [2]
+      : hasProduksiBreakdown
+        ? [3, 4, 5]
+        : [3];
 
     const body = filteredItems.map(item => {
       if (isSnapshotMode) {
@@ -327,12 +344,17 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
       infoLines.push(`Rincian Saldo: SKT (Tangan) = ${formatNumber(totalSaldoSKT)} Kg | SKM (Mesin) = ${formatNumber(totalSaldoSKM)} Kg`);
     }
 
+    setIsExportModalOpen(false);
     exportToPdf({
       title,
       infoLines,
       head,
       body,
-      fileName: `Saldo_Kode_PP1_${isSnapshotMode ? snapshotDate : 'Terkini'}`
+      fileName: `Saldo_Kode_PP1_${isSnapshotMode ? snapshotDate : 'Terkini'}_${pdfOrientation === 'portrait' ? 'Portrait' : 'Landscape'}`,
+      action,
+      orientation: pdfOrientation,
+      paperSize: pdfPaperSize,
+      rightAlignColumnIndices
     });
   };
 
@@ -399,12 +421,13 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
           </button>
 
           <button
-            onClick={handleExportPdf}
+            onClick={openExportModal}
             disabled={filteredItems.length === 0}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition-colors shrink-0 cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition-colors shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Pilih orientasi (Portrait / Landscape), ukuran kertas (A4 / F4), lalu Cetak Langsung atau Download PDF"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export PDF Saldo</span>
+            <Printer className="w-3.5 h-3.5" />
+            <span>Cetak / Export PDF</span>
           </button>
         </div>
       </div>
@@ -745,6 +768,169 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
         onClose={() => setIsSktSkmModalOpen(false)}
         onConfigChanged={() => setSktSkmVersion(v => v + 1)}
       />
+
+      {/* Modal Opsi Cetak Langsung & Export PDF Saldo */}
+      {isExportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4"
+          onClick={() => setIsExportModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center">
+                  <Printer className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Cetak &amp; Export PDF Saldo</h3>
+                  <p className="text-[11px] text-slate-500">Atur orientasi dan ukuran kertas sebelum mencetak</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsExportModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Ringkasan Dokumen */}
+              <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs space-y-0.5">
+                <div className="font-semibold text-slate-800 truncate">
+                  {isSnapshotMode
+                    ? `Snapshot Saldo per ${formatTanggalIndo(snapshotDate)}`
+                    : 'Saldo Persediaan Bahan Terkini'}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {filterKomoditas === 'all' ? 'Semua Bahan' : filterKomoditas} &bull; {filteredItems.length} kode/grade &bull; Total{' '}
+                  <span className="font-semibold text-slate-700 tabular-nums">{formatNumber(totalSaldo)} Kg</span>
+                </div>
+              </div>
+
+              {/* Pilih Orientasi Kertas */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-2">
+                  Orientasi Halaman
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setPdfOrientation('portrait')}
+                    className={`flex items-center gap-3 p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                      pdfOrientation === 'portrait'
+                        ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div
+                      className={`w-6 h-8 rounded border-2 shrink-0 flex flex-col justify-center gap-0.5 px-1 ${
+                        pdfOrientation === 'portrait' ? 'border-blue-600 bg-white' : 'border-slate-300 bg-slate-50'
+                      }`}
+                    >
+                      <span className="block h-0.5 bg-current opacity-40 rounded" />
+                      <span className="block h-0.5 bg-current opacity-40 rounded" />
+                      <span className="block h-0.5 bg-current opacity-40 rounded" />
+                    </div>
+                    <div>
+                      <div className={`text-xs font-bold ${pdfOrientation === 'portrait' ? 'text-blue-800' : 'text-slate-800'}`}>
+                        Portrait
+                      </div>
+                      <div className="text-[10.5px] text-slate-500">Tegak (Vertikal)</div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPdfOrientation('landscape')}
+                    className={`flex items-center gap-3 p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                      pdfOrientation === 'landscape'
+                        ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div
+                      className={`w-8 h-6 rounded border-2 shrink-0 flex flex-col justify-center gap-0.5 px-1 ${
+                        pdfOrientation === 'landscape' ? 'border-blue-600 bg-white' : 'border-slate-300 bg-slate-50'
+                      }`}
+                    >
+                      <span className="block h-0.5 bg-current opacity-40 rounded" />
+                      <span className="block h-0.5 bg-current opacity-40 rounded" />
+                    </div>
+                    <div>
+                      <div className={`text-xs font-bold ${pdfOrientation === 'landscape' ? 'text-blue-800' : 'text-slate-800'}`}>
+                        Landscape
+                      </div>
+                      <div className="text-[10.5px] text-slate-500">Mendatar (Lebar)</div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Pilih Ukuran Kertas */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-2">
+                  Ukuran Kertas
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setPdfPaperSize('a4')}
+                    className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      pdfPaperSize === 'a4'
+                        ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className={`text-xs font-bold ${pdfPaperSize === 'a4' ? 'text-blue-800' : 'text-slate-800'}`}>
+                      A4 Standar
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">210 &times; 297 mm</div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPdfPaperSize('f4')}
+                    className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      pdfPaperSize === 'f4'
+                        ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className={`text-xs font-bold ${pdfPaperSize === 'f4' ? 'text-blue-800' : 'text-slate-800'}`}>
+                      F4 / Folio
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">215 &times; 330 mm</div>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => handleExportPdf('download')}
+                className="flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportPdf('print')}
+                className="flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl text-white bg-blue-600 hover:bg-blue-700 shadow-xs transition-colors cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Cetak Langsung</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
         </div>
       )}
     </div>
