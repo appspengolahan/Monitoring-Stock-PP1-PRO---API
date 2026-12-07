@@ -1,6 +1,13 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { BSPPData } from '../../types';
-import { exportToPdf } from '../../services/pdfExport';
+import {
+  exportToPdf,
+  PdfOrientation,
+  PdfPaperSize,
+  PdfChartImage,
+  PdfKpiCard,
+  svgElementToPngDataUrl
+} from '../../services/pdfExport';
 import { parseDateIndo } from '../../utils/dateUtils';
 import { 
   Scale, 
@@ -14,7 +21,12 @@ import {
   Activity,
   CloudSun,
   Flame,
-  Thermometer
+  Thermometer,
+  Printer,
+  X,
+  CheckSquare,
+  Square,
+  Tag
 } from 'lucide-react';
 import { BSPPTelemetryWidget } from './BSPPTelemetryWidget';
 import { BSPPClimateAnalysis } from './BSPPClimateAnalysis';
@@ -31,6 +43,33 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
   const [filterFrom, setFilterFrom] = useState<string>('');
   const [filterTo, setFilterTo] = useState<string>('');
   const [filterGranularity, setFilterGranularity] = useState<'bulan' | 'entri'>('bulan');
+  const [showPointValues, setShowPointValues] = useState<boolean>(true);
+  const [hoveredPoint, setHoveredPoint] = useState<{
+    x: number;
+    y: number;
+    color: string;
+    periodLabel: string;
+    jenis: string;
+    labelNetto: number;
+    timbangUlang: number;
+    selisihKg: number;
+    pct: number;
+    count?: number;
+  } | null>(null);
+
+  // Refs untuk menangkap SVG Grafik ke PDF / Cetak Langsung
+  const trendSvgRef = useRef<SVGSVGElement | null>(null);
+  const barSvgRef = useRef<SVGSVGElement | null>(null);
+
+  // State Modal Opsi Cetak & Export PDF BSPP
+  const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [pdfOrientation, setPdfOrientation] = useState<PdfOrientation>('landscape');
+  const [pdfPaperSize, setPdfPaperSize] = useState<PdfPaperSize>('a4');
+  const [includeKpi, setIncludeKpi] = useState<boolean>(true);
+  const [includeTrendChart, setIncludeTrendChart] = useState<boolean>(true);
+  const [includeBarChart, setIncludeBarChart] = useState<boolean>(true);
+  const [includeTable, setIncludeTable] = useState<boolean>(true);
 
   const currentData = bsppList[selectedBahanIndex] || bsppList[0];
   const nameLower = (currentData?.nama || '').toLowerCase();
@@ -222,7 +261,11 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
 
   // Multi-line chart data (Per Bulan): for each month, calculate weighted selisih% per jenis
   const lineChartMonthlyData = useMemo(() => {
-    const map: { [month: string]: { [jenis: string]: { sumLabel: number; sumSelisih: number } } } = {};
+    const map: {
+      [month: string]: {
+        [jenis: string]: { sumLabel: number; sumTimbang: number; sumSelisih: number; count: number };
+      };
+    } = {};
     
     filteredEntries.forEach(e => {
       const d = new Date(e.tanggal);
@@ -230,16 +273,18 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
       const mKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       if (!map[mKey]) map[mKey] = {};
       if (!map[mKey][e.jenis]) {
-        map[mKey][e.jenis] = { sumLabel: 0, sumSelisih: 0 };
+        map[mKey][e.jenis] = { sumLabel: 0, sumTimbang: 0, sumSelisih: 0, count: 0 };
       }
       map[mKey][e.jenis].sumLabel += e.labelNetto || 0;
-      map[mKey][e.jenis].sumSelisih += (isBlend || isRajangI)
+      map[mKey][e.jenis].sumTimbang += e.timbangUlang || 0;
+      map[mKey][e.jenis].sumSelisih += isTobacco
         ? (e.timbangUlang - e.labelNetto)
         : (e.labelNetto - e.timbangUlang);
+      map[mKey][e.jenis].count += 1;
     });
 
     return map;
-  }, [filteredEntries, isBlend, isRajangI]);
+  }, [filteredEntries, isTobacco]);
 
   // Monthly aggregated data for bar chart (Lebih vs Kurang Kg)
   const monthlyBarData = useMemo(() => {
@@ -268,10 +313,10 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
     }));
   }, [filteredEntries, monthsKeys]);
 
-  // SVG Chart Geometry Constants
+  // SVG Chart Geometry Constants (memberi ruang ekstra atas & kanan agar badge nilai titik & label sumbu X tidak terpotong)
   const SVG_WIDTH = 1000;
-  const SVG_HEIGHT = 280;
-  const PADDING = { top: 25, right: 30, bottom: 45, left: 60 };
+  const SVG_HEIGHT = 300;
+  const PADDING = { top: 38, right: 48, bottom: 54, left: 66 };
   const CHART_W = SVG_WIDTH - PADDING.left - PADDING.right;
   const CHART_H = SVG_HEIGHT - PADDING.top - PADDING.bottom;
 
@@ -405,31 +450,119 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
     );
   }
 
-  // Export PDF Handler
-  const handleExportPdf = () => {
-    const head = ['Tanggal', 'Jenis', 'Label Netto (Kg)', 'Timbang Ulang (Kg)', 'Selisih (Kg)', 'Selisih (%)', 'Status'];
-    const body = tableEntries.map(e => [
-      formatTanggalIndo(e.tanggal),
-      e.jenis,
-      formatNumber(e.labelNetto),
-      formatNumber(e.timbangUlang),
-      formatNumber(e.selisihKg),
-      `${formatPercent(e.selisihPersen)}%`,
-      e.status
-    ]);
+  const canExportCharts = activeBsppTab === 'harian' && filteredEntries.length > 0;
+  const hasAnyExportSection =
+    includeKpi ||
+    (canExportCharts && includeTrendChart) ||
+    (canExportCharts && includeBarChart) ||
+    includeTable;
 
-    exportToPdf({
-      title: `Rekap BSPP (Bukti Selisih Persediaan) - ${currentData.nama}`,
-      infoLines: [
-        `Komoditas: ${currentData.nama} | Jenis: ${filterJenis === 'all' ? 'Semua Jenis' : filterJenis}`,
-        `Periode: ${filterPeriod === 'bulan_berjalan' ? `Bulan Berjalan (${latestMonthLabel})` : filterPeriod.startsWith('month:') ? formatMonthKey(filterPeriod.replace('month:', '')) : filterFrom || filterTo ? `${filterFrom || 'Awal'} s/d ${filterTo || 'Sekarang'}` : 'Semua Periode'} | Granularitas: ${filterGranularity === 'bulan' ? 'Per Bulan' : 'Per Entri'}`,
-        `Jumlah Data: ${stats.count} transaksi | Akumulasi Selisih: ${formatNumber(stats.totalSelisihKg)} Kg (${formatPercent(stats.totalSelisihPersen)}%)`,
-        `Frekuensi Status: ${stats.lebih} Lebih / ${stats.kurang} Kurang / ${stats.tanpa} Tanpa Selisih`
-      ],
-      head,
-      body,
-      fileName: `BSPP_${currentData.nama.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}`
-    });
+  // Export PDF / Cetak Langsung Handler dengan Pilihan Bagian Laporan, Grafik, Orientasi & Ukuran Kertas
+  const handleRunExport = async (action: 'download' | 'print') => {
+    if (!hasAnyExportSection || isExporting) return;
+    setIsExporting(true);
+    setHoveredPoint(null);
+
+    try {
+      const periodLabel = filterPeriod === 'bulan_berjalan'
+        ? `Bulan Berjalan (${latestMonthLabel})`
+        : filterPeriod.startsWith('month:')
+          ? formatMonthKey(filterPeriod.replace('month:', ''))
+          : filterFrom || filterTo
+            ? `${filterFrom || 'Awal'} s/d ${filterTo || 'Sekarang'}`
+            : 'Semua Periode';
+
+      const kpiCards: PdfKpiCard[] | undefined = includeKpi
+        ? [
+            { label: 'Jumlah Data', value: `${stats.count} entri` },
+            { label: 'Selisih Bobot (Kg)', value: `${formatNumber(stats.totalSelisihKg)} Kg` },
+            { label: 'Selisih (%)', value: `${formatPercent(stats.totalSelisihPersen)}%` },
+            {
+              label: 'Lebih / Kurang / Tanpa',
+              value: `${stats.lebih} / ${stats.kurang} / ${stats.tanpa}`
+            }
+          ]
+        : undefined;
+
+      const charts: PdfChartImage[] = [];
+
+      if (canExportCharts && includeTrendChart && trendSvgRef.current) {
+        try {
+          const dataUrl = await svgElementToPngDataUrl(trendSvgRef.current, 1800, 540);
+          charts.push({
+            title: `Tren Selisih (%) — ${filterGranularity === 'bulan' ? 'rata-rata per bulan' : 'per entri transaksi'}`,
+            subtitle:
+              filterGranularity === 'bulan'
+                ? 'Titik grafik menghitung rata-rata tertimbang selisih bobot tiap bulan'
+                : 'Titik grafik memetakan deviasi persentase tiap lembar bukti timbang',
+            legend: presentJenisList.map((jenis, idx) => ({
+              label: jenis,
+              color: LINE_COLORS[idx % LINE_COLORS.length]
+            })),
+            dataUrl,
+            aspectRatio: SVG_WIDTH / SVG_HEIGHT
+          });
+        } catch (err) {
+          console.warn('Gagal menangkap Grafik Tren Selisih:', err);
+        }
+      }
+
+      if (canExportCharts && includeBarChart && barSvgRef.current) {
+        try {
+          const dataUrl = await svgElementToPngDataUrl(barSvgRef.current, 1800, 540);
+          charts.push({
+            title: `Perbandingan Total BSPP Lebih vs Kurang ${filterGranularity === 'bulan' ? 'per Bulan (Kg)' : 'per Entri Transaksi (Kg)'}`,
+            subtitle:
+              filterGranularity === 'bulan'
+                ? 'Perbandingan akumulasi berat lebih (hijau) vs susut kurang (merah) per bulan'
+                : 'Perbandingan bobot transaksi selisih lebih (hijau) vs susut kurang (merah) per entri',
+            legend: [
+              { label: 'BSPP Lebih (Kg)', color: '#047857' },
+              { label: 'BSPP Kurang (Kg)', color: '#b91c1c' }
+            ],
+            dataUrl,
+            aspectRatio: SVG_WIDTH / SVG_HEIGHT
+          });
+        } catch (err) {
+          console.warn('Gagal menangkap Grafik Perbandingan:', err);
+        }
+      }
+
+      const head = ['Tanggal', 'Jenis', 'Label Netto (Kg)', 'Timbang Ulang (Kg)', 'Selisih (Kg)', 'Selisih (%)', 'Status'];
+      const body = includeTable
+        ? tableEntries.map(e => [
+            formatTanggalIndo(e.tanggal),
+            e.jenis,
+            formatNumber(e.labelNetto),
+            formatNumber(e.timbangUlang),
+            formatNumber(e.selisihKg),
+            `${formatPercent(e.selisihPersen)}%`,
+            e.status
+          ])
+        : [];
+
+      setIsExportModalOpen(false);
+      exportToPdf({
+        title: `Rekap BSPP (Bukti Selisih Persediaan) - ${currentData.nama}`,
+        infoLines: [
+          `Komoditas: ${currentData.nama} | Jenis: ${filterJenis === 'all' ? 'Semua Jenis' : filterJenis}`,
+          `Periode: ${periodLabel} | Granularitas: ${filterGranularity === 'bulan' ? 'Per Bulan' : 'Per Entri'}`
+        ],
+        kpiCards,
+        charts: charts.length > 0 ? charts : undefined,
+        includeTable,
+        tableTitle: includeTable ? `Rincian Transaksi BSPP (${tableEntries.length} entri)` : undefined,
+        head,
+        body,
+        rightAlignColumnIndices: [2, 3, 4, 5],
+        action,
+        orientation: pdfOrientation,
+        paperSize: pdfPaperSize,
+        fileName: `BSPP_${currentData.nama.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}_${pdfOrientation === 'portrait' ? 'Portrait' : 'Landscape'}`
+      });
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   return (
@@ -450,12 +583,13 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
         </div>
 
         <button
-          onClick={handleExportPdf}
+          onClick={() => setIsExportModalOpen(true)}
           disabled={tableEntries.length === 0}
-          className="flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition-colors shrink-0 shadow-xs cursor-pointer"
+          className="flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition-colors shrink-0 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          title="Pilih bagian laporan (KPI, Grafik, Tabel), orientasi, ukuran kertas, lalu Cetak Langsung atau Download PDF"
         >
-          <Download className="w-4 h-4" />
-          <span>Export PDF</span>
+          <Printer className="w-4 h-4" />
+          <span>Cetak / Export PDF</span>
         </button>
       </div>
 
@@ -725,8 +859,23 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
             </p>
           </div>
 
-          {/* Legend Badges for varieties */}
           <div className="flex flex-wrap items-center gap-3">
+            {/* Toggle Label Nilai Titik */}
+            <button
+              type="button"
+              onClick={() => setShowPointValues(v => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                showPointValues
+                  ? 'bg-sky-50 text-sky-800 border-sky-200'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+              title="Tampilkan atau sembunyikan angka nilai pada setiap titik grafik"
+            >
+              <Tag className="w-3 h-3" />
+              <span>Nilai Titik: {showPointValues ? 'Aktif' : 'Sembunyi'}</span>
+            </button>
+
+            {/* Legend Badges for varieties */}
             {presentJenisList.map((jenis, jIdx) => {
               const color = LINE_COLORS[jIdx % LINE_COLORS.length];
               return (
@@ -747,12 +896,81 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
             Tidak ada data tren untuk filter terpilih
           </div>
         ) : (
-          <div className="relative overflow-x-auto">
-            <div className="min-w-[700px] select-none">
+          <div
+            className="relative overflow-x-auto"
+            onMouseLeave={() => setHoveredPoint(null)}
+          >
+            <div className="min-w-[700px] select-none relative">
+              {/* Interactive Hover Tooltip Card (referensi gambar 2) */}
+              {hoveredPoint && (
+                <div
+                  className="pointer-events-none absolute z-20 w-56 bg-white/98 rounded-xl border border-slate-200 shadow-lg p-3 text-xs transition-all duration-100"
+                  style={{
+                    left: `${Math.min(78, Math.max(12, (hoveredPoint.x / SVG_WIDTH) * 100))}%`,
+                    top: `${Math.max(4, ((hoveredPoint.y - 12) / SVG_HEIGHT) * 100)}%`,
+                    transform: 'translate(-50%, -105%)'
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-slate-100">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: hoveredPoint.color }}
+                      />
+                      <span className="font-bold text-slate-900 truncate">{hoveredPoint.periodLabel}</span>
+                    </div>
+                    <span
+                      className="px-1.5 py-0.5 rounded-md text-[10.5px] font-bold font-mono shrink-0"
+                      style={{
+                        backgroundColor: `${hoveredPoint.color}18`,
+                        color: hoveredPoint.color
+                      }}
+                    >
+                      {formatPercent(hoveredPoint.pct)}%
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-700 truncate mb-1.5">
+                    {hoveredPoint.jenis}
+                  </div>
+                  <div className="space-y-1 text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Label Netto:</span>
+                      <span className="font-mono font-semibold text-slate-800">{formatNumber(hoveredPoint.labelNetto)} Kg</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Timbang Ulang:</span>
+                      <span className="font-mono font-semibold text-emerald-700">{formatNumber(hoveredPoint.timbangUlang)} Kg</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Selisih Bobot:</span>
+                      <span className={`font-mono font-bold ${hoveredPoint.selisihKg < 0 ? 'text-rose-700' : hoveredPoint.selisihKg > 0 ? 'text-emerald-700' : 'text-slate-700'}`}>
+                        {hoveredPoint.selisihKg > 0 ? '+' : ''}{formatNumber(hoveredPoint.selisihKg)} Kg
+                      </span>
+                    </div>
+                    {hoveredPoint.count !== undefined && (
+                      <div className="flex justify-between gap-2 pt-1 border-t border-slate-100">
+                        <span className="text-slate-500">Jumlah Entri:</span>
+                        <span className="font-mono font-bold text-blue-700">{hoveredPoint.count} transaksi</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <svg
+                ref={trendSvgRef}
                 viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
                 className="w-full h-auto overflow-visible font-sans"
               >
+                <defs>
+                  {presentJenisList.length === 1 && (
+                    <linearGradient id="bsppTrendAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={LINE_COLORS[0]} stopOpacity="0.18" />
+                      <stop offset="100%" stopColor={LINE_COLORS[0]} stopOpacity="0.01" />
+                    </linearGradient>
+                  )}
+                </defs>
+
                 {/* Horizontal Grid lines and Y-axis Labels */}
                 {yTicksTrend.map((tickVal) => {
                   const y = getYForPercent(tickVal);
@@ -764,15 +982,17 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                         y1={y}
                         x2={SVG_WIDTH - PADDING.right}
                         y2={y}
-                        className={isZero ? 'stroke-slate-400 dark:stroke-slate-500' : 'stroke-slate-200 dark:stroke-slate-800'}
+                        stroke={isZero ? '#94a3b8' : '#e2e8f0'}
                         strokeWidth={isZero ? '1.5' : '1'}
-                        strokeDasharray={isZero ? undefined : '2,2'}
+                        strokeDasharray={isZero ? undefined : '3,3'}
                       />
                       <text
                         x={PADDING.left - 10}
                         y={y + 3.5}
                         textAnchor="end"
-                        className="text-[10px] fill-slate-500 font-mono"
+                        fill="#64748b"
+                        fontSize="10"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       >
                         {formatPercent(tickVal)}%
                       </text>
@@ -782,11 +1002,14 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
 
                 {/* Y-axis Title */}
                 <text
-                  transform={`rotate(-90)`}
+                  transform="rotate(-90)"
                   x={-(PADDING.top + CHART_H / 2)}
-                  y={14}
+                  y={16}
                   textAnchor="middle"
-                  className="text-[11px] fill-slate-600 font-semibold"
+                  fill="#475569"
+                  fontSize="11"
+                  fontWeight="600"
+                  fontFamily="Inter, Arial, sans-serif"
                 >
                   Selisih %
                 </text>
@@ -807,15 +1030,18 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                           y1={PADDING.top}
                           x2={x}
                           y2={PADDING.top + CHART_H}
-                          className="stroke-slate-100 dark:stroke-slate-800/70"
+                          stroke="#f1f5f9"
                           strokeWidth="1"
                         />
                         <text
                           x={x}
                           y={PADDING.top + CHART_H + 20}
                           textAnchor="middle"
-                          transform={`rotate(-45 ${x} ${PADDING.top + CHART_H + 20})`}
-                          className="text-[9.5px] fill-slate-500 font-medium"
+                          transform={`rotate(-35 ${x} ${PADDING.top + CHART_H + 20})`}
+                          fill="#64748b"
+                          fontSize="10"
+                          fontWeight="500"
+                          fontFamily="Inter, Arial, sans-serif"
                         >
                           {label}
                         </text>
@@ -830,15 +1056,18 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                         y1={PADDING.top}
                         x2={tick.x}
                         y2={PADDING.top + CHART_H}
-                        className="stroke-slate-100 dark:stroke-slate-800/70"
+                        stroke="#f1f5f9"
                         strokeWidth="1"
                       />
                       <text
                         x={tick.x}
                         y={PADDING.top + CHART_H + 20}
                         textAnchor="middle"
-                        transform={`rotate(-45 ${tick.x} ${PADDING.top + CHART_H + 20})`}
-                        className="text-[9.5px] fill-slate-500 font-medium font-mono"
+                        transform={`rotate(-35 ${tick.x} ${PADDING.top + CHART_H + 20})`}
+                        fill="#64748b"
+                        fontSize="10"
+                        fontWeight="500"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       >
                         {tick.label}
                       </text>
@@ -846,89 +1075,251 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                   ))
                 )}
 
-                {/* Series Lines for Each Jenis */}
-                {presentJenisList.map((jenis, jIdx) => {
-                  const color = LINE_COLORS[jIdx % LINE_COLORS.length];
+                {/* Vertical hover guide line (ignored in PDF export) */}
+                {hoveredPoint && (
+                  <line
+                    data-export-ignore="true"
+                    x1={hoveredPoint.x}
+                    y1={hoveredPoint.y}
+                    x2={hoveredPoint.x}
+                    y2={PADDING.top + CHART_H}
+                    stroke={hoveredPoint.color}
+                    strokeWidth="1.5"
+                    strokeDasharray="3,3"
+                    opacity="0.7"
+                  />
+                )}
 
-                  // Collect coordinates for this series
-                  const points: { x: number; y: number; pct: number; label: string }[] = [];
+                {/* Series Lines, Area Fill & Value Badges for Each Jenis */}
+                {(() => {
+                  // Pre-build series points so we can stagger overlapping value badges cleanly across series
+                  const builtSeries = presentJenisList.map((jenis, jIdx) => {
+                    const color = LINE_COLORS[jIdx % LINE_COLORS.length];
+                    const points: {
+                      x: number;
+                      y: number;
+                      pct: number;
+                      periodLabel: string;
+                      labelNetto: number;
+                      timbangUlang: number;
+                      selisihKg: number;
+                      count?: number;
+                      tooltipText: string;
+                    }[] = [];
 
-                  if (filterGranularity === 'bulan') {
-                    monthsKeys.forEach((mKey, idx) => {
-                      const jData = lineChartMonthlyData[mKey]?.[jenis];
-                      if (jData && jData.sumLabel > 0) {
-                        const pct = (jData.sumSelisih / jData.sumLabel) * 100;
-                        const x = getXForMonthIndex(idx, monthsKeys.length);
-                        const y = getYForPercent(pct);
-                        points.push({ x, y, pct, label: `${jenis} (${mKey}): ${formatPercent(pct)}%` });
-                      }
-                    });
-                  } else {
-                    chronologicalEntries.forEach((e, idx) => {
-                      if (e.jenis === jenis) {
-                        const x = getXForEntryIndex(idx, chronologicalEntries.length);
-                        const y = getYForPercent(e.selisihPersen);
-                        points.push({
-                          x,
-                          y,
-                          pct: e.selisihPersen,
-                          label: `${jenis} [${formatTanggalIndo(e.tanggal)}]: Netto ${formatNumber(e.labelNetto)} Kg -> Selisih ${formatPercent(e.selisihPersen)}%`
-                        });
-                      }
-                    });
-                  }
-
-                  if (points.length === 0) return null;
-
-                  // Build smooth curve path
-                  let dPath = `M ${points[0].x} ${points[0].y}`;
-                  if (points.length > 1) {
-                    for (let i = 0; i < points.length - 1; i++) {
-                      const p0 = points[i === 0 ? 0 : i - 1];
-                      const p1 = points[i];
-                      const p2 = points[i + 1];
-                      const p3 = points[i + 2 < points.length ? i + 2 : points.length - 1];
-
-                      const cp1x = p1.x + (p2.x - p0.x) / 6;
-                      const cp1y = p1.y + (p2.y - p0.y) / 6;
-                      const cp2x = p2.x - (p3.x - p1.x) / 6;
-                      const cp2y = p2.y - (p3.y - p1.y) / 6;
-
-                      dPath += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2.x} ${p2.y}`;
+                    if (filterGranularity === 'bulan') {
+                      monthsKeys.forEach((mKey, idx) => {
+                        const jData = lineChartMonthlyData[mKey]?.[jenis];
+                        if (jData && jData.sumLabel > 0) {
+                          const pct = (jData.sumSelisih / jData.sumLabel) * 100;
+                          const x = getXForMonthIndex(idx, monthsKeys.length);
+                          const y = getYForPercent(pct);
+                          const pLabel = formatMonthKey(mKey);
+                          points.push({
+                            x,
+                            y,
+                            pct,
+                            periodLabel: pLabel,
+                            labelNetto: jData.sumLabel,
+                            timbangUlang: jData.sumTimbang,
+                            selisihKg: jData.sumSelisih,
+                            count: jData.count,
+                            tooltipText: `${jenis} (${pLabel}): ${formatPercent(pct)}%`
+                          });
+                        }
+                      });
+                    } else {
+                      chronologicalEntries.forEach((e, idx) => {
+                        if (e.jenis === jenis) {
+                          const x = getXForEntryIndex(idx, chronologicalEntries.length);
+                          const y = getYForPercent(e.selisihPersen);
+                          const pLabel = formatTanggalIndo(e.tanggal);
+                          points.push({
+                            x,
+                            y,
+                            pct: e.selisihPersen,
+                            periodLabel: pLabel,
+                            labelNetto: e.labelNetto,
+                            timbangUlang: e.timbangUlang,
+                            selisihKg: e.selisihKg,
+                            tooltipText: `${jenis} [${pLabel}]: Netto ${formatNumber(e.labelNetto)} Kg -> Selisih ${formatPercent(e.selisihPersen)}%`
+                          });
+                        }
+                      });
                     }
-                  }
 
-                  return (
-                    <g key={jenis}>
-                      {/* Line */}
-                      {points.length > 1 && (
-                        <path
-                          d={dPath}
-                          fill="none"
-                          stroke={color}
-                          strokeWidth={filterGranularity === 'bulan' ? '2.5' : '1.8'}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      )}
+                    return { jenis, jIdx, color, points };
+                  });
 
-                      {/* Circles on each point */}
-                      {points.map((pt, pIdx) => (
-                        <circle
-                          key={pIdx}
-                          cx={pt.x}
-                          cy={pt.y}
-                          r={filterGranularity === 'bulan' ? 4 : 3}
-                          stroke={color}
-                          strokeWidth={filterGranularity === 'bulan' ? 2.5 : 1.5}
-                          className="fill-white dark:fill-slate-900 cursor-pointer hover:r-6 transition-all"
-                        >
-                          <title>{pt.label}</title>
-                        </circle>
-                      ))}
-                    </g>
-                  );
-                })}
+                  // Track placed badge rects to prevent label collisions on dense/multi-series views
+                  const placedBadges: { x: number; y: number }[] = [];
+
+                  return builtSeries.map(({ jenis, jIdx, color, points }) => {
+                    if (points.length === 0) return null;
+
+                    // Build smooth curve path
+                    let dPath = `M ${points[0].x} ${points[0].y}`;
+                    if (points.length > 1) {
+                      for (let i = 0; i < points.length - 1; i++) {
+                        const p0 = points[i === 0 ? 0 : i - 1];
+                        const p1 = points[i];
+                        const p2 = points[i + 1];
+                        const p3 = points[i + 2 < points.length ? i + 2 : points.length - 1];
+
+                        const cp1x = p1.x + (p2.x - p0.x) / 6;
+                        const cp1y = p1.y + (p2.y - p0.y) / 6;
+                        const cp2x = p2.x - (p3.x - p1.x) / 6;
+                        const cp2y = p2.y - (p3.y - p1.y) / 6;
+
+                        dPath += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2.x} ${p2.y}`;
+                      }
+                    }
+
+                    // Area gradient path for single-series mode (matching reference image 2)
+                    const baseY = PADDING.top + CHART_H;
+                    const areaPath =
+                      presentJenisList.length === 1 && points.length > 1
+                        ? `${dPath} L ${points[points.length - 1].x} ${baseY} L ${points[0].x} ${baseY} Z`
+                        : '';
+
+                    // Determine which indices should display value badges in 'entri' mode if very dense
+                    const maxEntriBadges = 12;
+                    const entriStep = points.length > 20 ? Math.ceil(points.length / maxEntriBadges) : 1;
+
+                    return (
+                      <g key={jenis}>
+                        {areaPath && (
+                          <path d={areaPath} fill="url(#bsppTrendAreaGrad)" stroke="none" />
+                        )}
+
+                        {points.length > 1 && (
+                          <path
+                            d={dPath}
+                            fill="none"
+                            stroke={color}
+                            strokeWidth={filterGranularity === 'bulan' ? '2.5' : '1.8'}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        )}
+
+                        {points.map((pt, pIdx) => {
+                          const isHovered =
+                            hoveredPoint &&
+                            Math.abs(hoveredPoint.x - pt.x) < 1 &&
+                            Math.abs(hoveredPoint.y - pt.y) < 1 &&
+                            hoveredPoint.jenis === jenis;
+
+                          const shouldConsiderBadge =
+                            showPointValues &&
+                            (filterGranularity === 'bulan'
+                              ? presentJenisList.length <= 5
+                              : pIdx === 0 || pIdx === points.length - 1 || pIdx % entriStep === 0);
+
+                          let badgeY: number | null = null;
+                          if (shouldConsiderBadge) {
+                            const preferredAbove = pt.y - 22;
+                            const preferredBelow = pt.y + 10;
+                            const candidates = [preferredAbove, preferredBelow, pt.y - 40, pt.y + 28];
+                            for (const cy of candidates) {
+                              const clampedY = Math.max(4, Math.min(PADDING.top + CHART_H - 18, cy));
+                              const overlaps = placedBadges.some(
+                                b => Math.abs(b.x - pt.x) < 48 && Math.abs(b.y - clampedY) < 18
+                              );
+                              if (!overlaps) {
+                                badgeY = clampedY;
+                                placedBadges.push({ x: pt.x, y: clampedY });
+                                break;
+                              }
+                            }
+                          }
+
+                          const valueText = `${formatPercent(pt.pct)}%`;
+                          const badgeWidth = Math.max(44, valueText.length * 6.5 + 12);
+                          const badgeHeight = 17;
+                          const badgeX = Math.max(
+                            PADDING.left + 2,
+                            Math.min(SVG_WIDTH - PADDING.right - badgeWidth + 20, pt.x - badgeWidth / 2)
+                          );
+
+                          return (
+                            <g
+                              key={`${jIdx}-${pIdx}`}
+                              className="cursor-pointer"
+                              onMouseEnter={() =>
+                                setHoveredPoint({
+                                  x: pt.x,
+                                  y: pt.y,
+                                  color,
+                                  periodLabel: pt.periodLabel,
+                                  jenis,
+                                  labelNetto: pt.labelNetto,
+                                  timbangUlang: pt.timbangUlang,
+                                  selisihKg: pt.selisihKg,
+                                  pct: pt.pct,
+                                  count: pt.count
+                                })
+                              }
+                            >
+                              {/* Rounded Value Pill Badge on Point (referensi gambar 2) */}
+                              {badgeY !== null && (
+                                <g>
+                                  <rect
+                                    x={badgeX}
+                                    y={badgeY}
+                                    width={badgeWidth}
+                                    height={badgeHeight}
+                                    rx="5"
+                                    ry="5"
+                                    fill={isHovered ? color : '#ffffff'}
+                                    stroke={color}
+                                    strokeOpacity={isHovered ? '1' : '0.45'}
+                                    strokeWidth="1"
+                                  />
+                                  <text
+                                    x={badgeX + badgeWidth / 2}
+                                    y={badgeY + 11.8}
+                                    textAnchor="middle"
+                                    fill={isHovered ? '#ffffff' : presentJenisList.length === 1 ? '#0f172a' : color}
+                                    fontSize="9.5"
+                                    fontWeight="700"
+                                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                  >
+                                    {valueText}
+                                  </text>
+                                </g>
+                              )}
+
+                              {/* Outer Halo when hovered */}
+                              {isHovered && (
+                                <circle
+                                  data-export-ignore="true"
+                                  cx={pt.x}
+                                  cy={pt.y}
+                                  r={8}
+                                  fill={color}
+                                  fillOpacity="0.18"
+                                />
+                              )}
+
+                              {/* Node Circle */}
+                              <circle
+                                cx={pt.x}
+                                cy={pt.y}
+                                r={isHovered ? 5.5 : filterGranularity === 'bulan' ? 4.5 : 3.2}
+                                fill={isHovered ? color : '#ffffff'}
+                                stroke={color}
+                                strokeWidth={filterGranularity === 'bulan' ? 2.5 : 1.8}
+                              >
+                                <title>{pt.tooltipText}</title>
+                              </circle>
+                            </g>
+                          );
+                        })}
+                      </g>
+                    );
+                  });
+                })()}
               </svg>
             </div>
           </div>
@@ -968,6 +1359,7 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
           <div className="relative overflow-x-auto">
             <div className="min-w-[700px] select-none">
               <svg
+                ref={barSvgRef}
                 viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
                 className="w-full h-auto overflow-visible font-sans"
               >
@@ -981,15 +1373,17 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                         y1={y}
                         x2={SVG_WIDTH - PADDING.right}
                         y2={y}
-                        className="stroke-slate-200 dark:stroke-slate-800"
-                        strokeWidth="1"
-                        strokeDasharray={val === 0 ? undefined : '2,2'}
+                        stroke={val === 0 ? '#94a3b8' : '#e2e8f0'}
+                        strokeWidth={val === 0 ? '1.2' : '1'}
+                        strokeDasharray={val === 0 ? undefined : '3,3'}
                       />
                       <text
                         x={PADDING.left - 10}
                         y={y + 3.5}
                         textAnchor="end"
-                        className="text-[10px] fill-slate-500 font-mono"
+                        fill="#64748b"
+                        fontSize="10"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       >
                         {formatNumber(val)}
                       </text>
@@ -999,11 +1393,14 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
 
                 {/* Y-axis Title */}
                 <text
-                  transform={`rotate(-90)`}
+                  transform="rotate(-90)"
                   x={-(PADDING.top + CHART_H / 2)}
                   y={16}
                   textAnchor="middle"
-                  className="text-[11px] fill-slate-600 font-semibold"
+                  fill="#475569"
+                  fontSize="11"
+                  fontWeight="600"
+                  fontFamily="Inter, Arial, sans-serif"
                 >
                   Kg
                 </text>
@@ -1012,8 +1409,8 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                 {filterGranularity === 'bulan' ? (
                   monthlyBarData.map((m, idx) => {
                     const xCenter = getXForMonthIndex(idx, monthlyBarData.length);
-                    const barWidth = Math.min(22, Math.max(10, (CHART_W / monthlyBarData.length) * 0.35));
-                    const gap = 2;
+                    const barWidth = Math.min(26, Math.max(12, (CHART_W / monthlyBarData.length) * 0.3));
+                    const gap = 3;
 
                     const hLebih = (m.lebihKg / (maxBarKg || 1)) * CHART_H;
                     const hKurang = (m.kurangKg / (maxBarKg || 1)) * CHART_H;
@@ -1026,34 +1423,68 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                       ? d.toLocaleDateString('id-ID', { month: 'short', year: 'numeric' })
                       : m.label;
 
+                    const showBarLabels = showPointValues && monthlyBarData.length <= 16;
+
                     return (
                       <g key={m.key} className="group">
                         {/* Bar Lebih (Hijau Pekat) */}
                         {m.lebihKg > 0 && (
-                          <rect
-                            x={xCenter - barWidth - gap / 2}
-                            y={yLebih}
-                            width={barWidth}
-                            height={Math.max(2, hLebih)}
-                            fill="#047857"
-                            className="transition-all hover:opacity-85 cursor-pointer"
-                          >
-                            <title>{`${label} - BSPP Lebih: ${formatNumber(m.lebihKg)} Kg`}</title>
-                          </rect>
+                          <>
+                            <rect
+                              x={xCenter - barWidth - gap / 2}
+                              y={yLebih}
+                              width={barWidth}
+                              height={Math.max(2, hLebih)}
+                              rx="2"
+                              fill="#047857"
+                              className="transition-all hover:opacity-85 cursor-pointer"
+                            >
+                              <title>{`${label} - BSPP Lebih: ${formatNumber(m.lebihKg)} Kg`}</title>
+                            </rect>
+                            {showBarLabels && (
+                              <text
+                                x={xCenter - barWidth / 2 - gap / 2}
+                                y={Math.max(14, yLebih - 5)}
+                                textAnchor="middle"
+                                fill="#047857"
+                                fontSize="9"
+                                fontWeight="700"
+                                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                              >
+                                {formatNumber(m.lebihKg)}
+                              </text>
+                            )}
+                          </>
                         )}
 
                         {/* Bar Kurang (Merah Marun) */}
                         {m.kurangKg > 0 && (
-                          <rect
-                            x={xCenter + gap / 2}
-                            y={yKurang}
-                            width={barWidth}
-                            height={Math.max(2, hKurang)}
-                            fill="#b91c1c"
-                            className="transition-all hover:opacity-85 cursor-pointer"
-                          >
-                            <title>{`${label} - BSPP Kurang: ${formatNumber(m.kurangKg)} Kg`}</title>
-                          </rect>
+                          <>
+                            <rect
+                              x={xCenter + gap / 2}
+                              y={yKurang}
+                              width={barWidth}
+                              height={Math.max(2, hKurang)}
+                              rx="2"
+                              fill="#b91c1c"
+                              className="transition-all hover:opacity-85 cursor-pointer"
+                            >
+                              <title>{`${label} - BSPP Kurang: ${formatNumber(m.kurangKg)} Kg`}</title>
+                            </rect>
+                            {showBarLabels && (
+                              <text
+                                x={xCenter + barWidth / 2 + gap / 2}
+                                y={Math.max(14, yKurang - 5)}
+                                textAnchor="middle"
+                                fill="#b91c1c"
+                                fontSize="9"
+                                fontWeight="700"
+                                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                              >
+                                {formatNumber(m.kurangKg)}
+                              </text>
+                            )}
+                          </>
                         )}
 
                         {/* X-axis Label */}
@@ -1061,8 +1492,11 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                           x={xCenter}
                           y={PADDING.top + CHART_H + 20}
                           textAnchor="middle"
-                          transform={`rotate(-45 ${xCenter} ${PADDING.top + CHART_H + 20})`}
-                          className="text-[9.5px] fill-slate-500 font-medium"
+                          transform={`rotate(-35 ${xCenter} ${PADDING.top + CHART_H + 20})`}
+                          fill="#64748b"
+                          fontSize="10"
+                          fontWeight="500"
+                          fontFamily="Inter, Arial, sans-serif"
                         >
                           {label}
                         </text>
@@ -1107,8 +1541,11 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
                     x={tick.x}
                     y={PADDING.top + CHART_H + 20}
                     textAnchor="middle"
-                    transform={`rotate(-45 ${tick.x} ${PADDING.top + CHART_H + 20})`}
-                    className="text-[9.5px] fill-slate-500 font-medium font-mono"
+                    transform={`rotate(-35 ${tick.x} ${PADDING.top + CHART_H + 20})`}
+                    fill="#64748b"
+                    fontSize="10"
+                    fontWeight="500"
+                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                   >
                     {tick.label}
                   </text>
@@ -1224,6 +1661,267 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
         </table>
       </div>
         </>
+      )}
+
+      {/* Modal Opsi Cetak Langsung & Export PDF BSPP */}
+      {isExportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4"
+          onClick={() => !isExporting && setIsExportModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
+            onClick={e => e.stopPropagation()}
+          >
+            {/* Header Modal */}
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/80 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center">
+                  <Printer className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Cetak &amp; Export Laporan BSPP</h3>
+                  <p className="text-[11px] text-slate-500">Pilih bagian laporan, grafik, orientasi, dan ukuran kertas</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !isExporting && setIsExportModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Body Modal */}
+            <div className="p-5 space-y-4 overflow-y-auto">
+              {/* Info Filter Aktif */}
+              <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs space-y-0.5">
+                <div className="font-semibold text-slate-800 truncate">
+                  {currentData.nama} — {filterJenis === 'all' ? 'Semua Jenis' : filterJenis}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {stats.count} entri &bull; Selisih{' '}
+                  <span className="font-semibold text-slate-700 tabular-nums">
+                    {formatNumber(stats.totalSelisihKg)} Kg ({formatPercent(stats.totalSelisihPersen)}%)
+                  </span>
+                </div>
+              </div>
+
+              {/* Pilih Bagian Laporan */}
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                    Bagian Laporan yang Disertakan
+                  </label>
+                  <div className="flex items-center gap-1.5 text-[10.5px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncludeKpi(true);
+                        setIncludeTrendChart(true);
+                        setIncludeBarChart(true);
+                        setIncludeTable(true);
+                      }}
+                      className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 hover:bg-blue-100 font-semibold cursor-pointer"
+                    >
+                      Semua
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncludeKpi(true);
+                        setIncludeTrendChart(true);
+                        setIncludeBarChart(true);
+                        setIncludeTable(false);
+                      }}
+                      className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 hover:bg-slate-200 font-semibold cursor-pointer"
+                    >
+                      Grafik &amp; KPI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncludeKpi(false);
+                        setIncludeTrendChart(false);
+                        setIncludeBarChart(false);
+                        setIncludeTable(true);
+                      }}
+                      className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 hover:bg-slate-200 font-semibold cursor-pointer"
+                    >
+                      Tabel Saja
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setIncludeKpi(v => !v)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      includeKpi ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    {includeKpi ? <CheckSquare className="w-4 h-4 text-blue-600 shrink-0" /> : <Square className="w-4 h-4 text-slate-400 shrink-0" />}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">Ringkasan Statistik (4 Kartu KPI)</div>
+                      <div className="text-[10.5px] text-slate-500">Jumlah data, selisih Kg, selisih %, dan frekuensi status</div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!canExportCharts}
+                    onClick={() => setIncludeTrendChart(v => !v)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      canExportCharts && includeTrendChart ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    {canExportCharts && includeTrendChart ? <CheckSquare className="w-4 h-4 text-blue-600 shrink-0" /> : <Square className="w-4 h-4 text-slate-400 shrink-0" />}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">Grafik 1: Tren Selisih (%)</div>
+                      <div className="text-[10.5px] text-slate-500">
+                        {canExportCharts
+                          ? 'Grafik garis resolusi tinggi lengkap dengan nilai titik & legenda'
+                          : 'Buka tab "1. Analisis Harian" untuk menyertakan grafik ini'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!canExportCharts}
+                    onClick={() => setIncludeBarChart(v => !v)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      canExportCharts && includeBarChart ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    {canExportCharts && includeBarChart ? <CheckSquare className="w-4 h-4 text-blue-600 shrink-0" /> : <Square className="w-4 h-4 text-slate-400 shrink-0" />}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">Grafik 2: Perbandingan Lebih vs Kurang (Kg)</div>
+                      <div className="text-[10.5px] text-slate-500">
+                        {canExportCharts
+                          ? 'Grafik batang komparasi akumulasi berat lebih vs kurang'
+                          : 'Buka tab "1. Analisis Harian" untuk menyertakan grafik ini'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIncludeTable(v => !v)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      includeTable ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    {includeTable ? <CheckSquare className="w-4 h-4 text-blue-600 shrink-0" /> : <Square className="w-4 h-4 text-slate-400 shrink-0" />}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">Tabel Rincian Data BSPP ({tableEntries.length} baris)</div>
+                      <div className="text-[10.5px] text-slate-500">Daftar lengkap tanggal, jenis, netto, timbang ulang, selisih &amp; status</div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Orientasi & Ukuran Kertas */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                    Orientasi Halaman
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPdfOrientation('portrait')}
+                      className={`px-2.5 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                        pdfOrientation === 'portrait'
+                          ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30 text-blue-800 font-bold'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 font-medium'
+                      } text-xs`}
+                    >
+                      Portrait
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPdfOrientation('landscape')}
+                      className={`px-2.5 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                        pdfOrientation === 'landscape'
+                          ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30 text-blue-800 font-bold'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 font-medium'
+                      } text-xs`}
+                    >
+                      Landscape
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                    Ukuran Kertas
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPdfPaperSize('a4')}
+                      className={`px-2.5 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                        pdfPaperSize === 'a4'
+                          ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30 text-blue-800 font-bold'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 font-medium'
+                      } text-xs`}
+                    >
+                      A4
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPdfPaperSize('f4')}
+                      className={`px-2.5 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                        pdfPaperSize === 'f4'
+                          ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600/30 text-blue-800 font-bold'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 font-medium'
+                      } text-xs`}
+                    >
+                      F4 / Folio
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Footer Actions */}
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 shrink-0">
+              {!hasAnyExportSection ? (
+                <span className="text-[11px] text-rose-600 font-medium">
+                  Pilih minimal 1 bagian laporan untuk diekspor.
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500">
+                  {pdfPaperSize.toUpperCase()} &bull; {pdfOrientation === 'portrait' ? 'Portrait' : 'Landscape'}
+                </span>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={!hasAnyExportSection || isExporting}
+                  onClick={() => handleRunExport('download')}
+                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isExporting ? 'Memproses...' : 'Download PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasAnyExportSection || isExporting}
+                  onClick={() => handleRunExport('print')}
+                  className="flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl text-white bg-blue-600 hover:bg-blue-700 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>{isExporting ? 'Memproses...' : 'Cetak Langsung'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

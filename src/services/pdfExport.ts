@@ -8,6 +8,20 @@ const PDF_FOOTER_TEXT = 'Divisi Produksi I - All Rights Reserved';
 export type PdfOrientation = 'portrait' | 'landscape';
 export type PdfPaperSize = 'a4' | 'f4';
 
+export interface PdfKpiCard {
+  label: string;
+  value: string;
+  subtext?: string;
+}
+
+export interface PdfChartImage {
+  title: string;
+  subtitle?: string;
+  legend?: { label: string; color: string }[];
+  dataUrl: string;
+  aspectRatio?: number; // width / height, e.g. 1000 / 300
+}
+
 export interface PdfExportOptions {
   title: string;
   infoLines?: string[];
@@ -18,6 +32,68 @@ export interface PdfExportOptions {
   orientation?: PdfOrientation;
   paperSize?: PdfPaperSize;
   rightAlignColumnIndices?: number[];
+  kpiCards?: PdfKpiCard[];
+  charts?: PdfChartImage[];
+  includeTable?: boolean;
+  tableTitle?: string;
+}
+
+export async function svgElementToPngDataUrl(
+  svgEl: SVGSVGElement,
+  exportWidth = 1800,
+  exportHeight = 540
+): Promise<string> {
+  const clone = svgEl.cloneNode(true) as SVGSVGElement;
+  clone.querySelectorAll('[data-export-ignore="true"]').forEach(node => node.remove());
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', String(exportWidth));
+  clone.setAttribute('height', String(exportHeight));
+  clone.style.backgroundColor = '#ffffff';
+
+  const vb = (svgEl.getAttribute('viewBox') || '0 0 1000 300').split(/\s+/).map(Number);
+  const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  bgRect.setAttribute('x', String(vb[0] || 0));
+  bgRect.setAttribute('y', String(vb[1] || 0));
+  bgRect.setAttribute('width', String(vb[2] || 1000));
+  bgRect.setAttribute('height', String(vb[3] || 300));
+  bgRect.setAttribute('fill', '#ffffff');
+  clone.insertBefore(bgRect, clone.firstChild);
+
+  const serializer = new XMLSerializer();
+  const svgString = serializer.serializeToString(clone);
+  const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(svgBlob);
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = exportWidth;
+        canvas.height = exportHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          reject(new Error('Canvas context unavailable'));
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, exportWidth, exportHeight);
+        ctx.drawImage(img, 0, 0, exportWidth, exportHeight);
+        const pngDataUrl = canvas.toDataURL('image/png', 1.0);
+        URL.revokeObjectURL(url);
+        resolve(pngDataUrl);
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
+    };
+    img.onerror = err => {
+      URL.revokeObjectURL(url);
+      reject(err);
+    };
+    img.src = url;
+  });
 }
 
 function escapeHtmlForPrint(value: string | number): string {
@@ -29,6 +105,18 @@ function escapeHtmlForPrint(value: string | number): string {
     .replace(/'/g, '&#39;');
 }
 
+function hexToRgbTuple(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '').trim();
+  if (clean.length === 6) {
+    return [
+      parseInt(clean.slice(0, 2), 16) || 24,
+      parseInt(clean.slice(2, 4), 16) || 95,
+      parseInt(clean.slice(4, 6), 16) || 165
+    ];
+  }
+  return [24, 95, 165];
+}
+
 function printTableDirect(
   options: PdfExportOptions,
   orientation: PdfOrientation,
@@ -36,6 +124,7 @@ function printTableDirect(
   dicetakText: string
 ): void {
   const rightSet = new Set(options.rightAlignColumnIndices || []);
+  const includeTable = options.includeTable !== false && options.head.length > 0;
   const pageSizeCss = paperSize === 'f4'
     ? (orientation === 'portrait' ? '215mm 330mm' : '330mm 215mm')
     : `A4 ${orientation}`;
@@ -43,6 +132,45 @@ function printTableDirect(
   const infoHtml = (options.infoLines || [])
     .map(line => `<div class="info-line">${escapeHtmlForPrint(line)}</div>`)
     .join('');
+
+  const kpiHtml = options.kpiCards && options.kpiCards.length > 0
+    ? `<div class="kpi-grid" style="grid-template-columns: repeat(${Math.min(4, options.kpiCards.length)}, minmax(0, 1fr));">
+        ${options.kpiCards
+          .map(
+            c => `<div class="kpi-card">
+              <div class="kpi-label">${escapeHtmlForPrint(c.label)}</div>
+              <div class="kpi-value">${escapeHtmlForPrint(c.value)}</div>
+              ${c.subtext ? `<div class="kpi-sub">${escapeHtmlForPrint(c.subtext)}</div>` : ''}
+            </div>`
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  const chartsHtml = options.charts && options.charts.length > 0
+    ? options.charts
+        .map(ch => {
+          const legendHtml = ch.legend && ch.legend.length > 0
+            ? `<div class="chart-legend">${ch.legend
+                .slice(0, 12)
+                .map(
+                  l => `<span class="legend-item"><span class="legend-dot" style="background:${escapeHtmlForPrint(l.color)};"></span>${escapeHtmlForPrint(l.label)}</span>`
+                )
+                .join('')}</div>`
+            : '';
+          return `<div class="chart-box">
+            <div class="chart-header">
+              <div>
+                <div class="chart-title">${escapeHtmlForPrint(ch.title)}</div>
+                ${ch.subtitle ? `<div class="chart-subtitle">${escapeHtmlForPrint(ch.subtitle)}</div>` : ''}
+              </div>
+              ${legendHtml}
+            </div>
+            <img class="chart-img" src="${ch.dataUrl}" alt="${escapeHtmlForPrint(ch.title)}" />
+          </div>`;
+        })
+        .join('')
+    : '';
 
   const headHtml = options.head
     .map((h, idx) => `<th class="${rightSet.has(idx) ? 'num' : ''}">${escapeHtmlForPrint(h)}</th>`)
@@ -59,6 +187,18 @@ function printTableDirect(
           .join('')}</tr>`
     )
     .join('');
+
+  const tableSectionHtml = includeTable
+    ? `${options.tableTitle ? `<div class="section-heading">${escapeHtmlForPrint(options.tableTitle)}</div>` : ''}
+      <table>
+        <thead>
+          <tr>${headHtml}</tr>
+        </thead>
+        <tbody>
+          ${bodyHtml}
+        </tbody>
+      </table>`
+    : '';
 
   const html = `<!DOCTYPE html>
 <html lang="id">
@@ -80,7 +220,7 @@ function printTableDirect(
       print-color-adjust: exact;
     }
     .doc-title {
-      font-size: 14pt;
+      font-size: 13.5pt;
       font-weight: 700;
       color: #0f172a;
       margin: 0 0 3px 0;
@@ -92,11 +232,99 @@ function printTableDirect(
     }
     .info-block {
       margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #e2e8f0;
     }
     .info-line {
       font-size: 8.5pt;
       color: #64748b;
       line-height: 1.45;
+    }
+    .kpi-grid {
+      display: grid;
+      gap: 8px;
+      margin-bottom: 12px;
+      page-break-inside: avoid;
+    }
+    .kpi-card {
+      border: 0.75px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 7px 10px;
+      background: #f8fafc;
+    }
+    .kpi-label {
+      font-size: 7.5pt;
+      color: #64748b;
+      font-weight: 600;
+      margin-bottom: 3px;
+    }
+    .kpi-value {
+      font-size: 11.5pt;
+      font-weight: 700;
+      color: #0f172a;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub {
+      font-size: 7pt;
+      color: #64748b;
+      margin-top: 2px;
+    }
+    .chart-box {
+      border: 0.75px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 12px;
+      background: #ffffff;
+      page-break-inside: avoid;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .chart-title {
+      font-size: 9.5pt;
+      font-weight: 700;
+      color: #1e293b;
+    }
+    .chart-subtitle {
+      font-size: 7.5pt;
+      color: #64748b;
+      margin-top: 1px;
+    }
+    .chart-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: flex-end;
+      max-width: 55%;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 7.5pt;
+      color: #334155;
+      font-weight: 600;
+    }
+    .legend-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .chart-img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .section-heading {
+      font-size: 9.5pt;
+      font-weight: 700;
+      color: #1e293b;
+      margin: 10px 0 6px 0;
     }
     table {
       width: 100%;
@@ -146,14 +374,9 @@ function printTableDirect(
   <div class="doc-title">${escapeHtmlForPrint(APP_NAME)}</div>
   <div class="doc-subtitle">${escapeHtmlForPrint(options.title)}</div>
   ${infoHtml ? `<div class="info-block">${infoHtml}</div>` : ''}
-  <table>
-    <thead>
-      <tr>${headHtml}</tr>
-    </thead>
-    <tbody>
-      ${bodyHtml}
-    </tbody>
-  </table>
+  ${kpiHtml}
+  ${chartsHtml}
+  ${tableSectionHtml}
   <div class="print-footer">
     <span>${escapeHtmlForPrint(dicetakText)}</span>
     <span>${escapeHtmlForPrint(PDF_FOOTER_TEXT)}</span>
@@ -202,7 +425,7 @@ function printTableDirect(
   };
 
   iframe.onload = () => {
-    setTimeout(triggerPrint, 120);
+    setTimeout(triggerPrint, 180);
   };
   iframe.srcdoc = html;
   document.body.appendChild(iframe);
@@ -211,6 +434,7 @@ function printTableDirect(
 export function exportToPdf(options: PdfExportOptions): void {
   const orientation: PdfOrientation = options.orientation || 'landscape';
   const paperSize: PdfPaperSize = options.paperSize || 'a4';
+  const includeTable = options.includeTable !== false && options.head.length > 0;
   const dicetakText = 'Dicetak: ' + new Date().toLocaleString('id-ID', {
     dateStyle: 'medium',
     timeStyle: 'short'
@@ -226,58 +450,183 @@ export function exportToPdf(options: PdfExportOptions): void {
   const doc = new jsPDF({ orientation, unit: 'pt', format });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
+  const marginX = 40;
+  const usableWidth = pageWidth - marginX * 2;
 
   // Header Title
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(14);
   doc.setTextColor(15, 23, 42); // slate-900
-  doc.text(APP_NAME, 40, 38);
+  doc.text(APP_NAME, marginX, 38);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(11);
   doc.setTextColor(71, 85, 105); // slate-600
-  doc.text(options.title, 40, 54);
+  doc.text(options.title, marginX, 54);
 
-  let startY = 70;
+  let cursorY = 70;
   if (options.infoLines && options.infoLines.length > 0) {
-    doc.setFontSize(9);
+    doc.setFontSize(8.5);
     doc.setTextColor(100, 116, 139); // slate-500
     options.infoLines.forEach(line => {
-      doc.text(line, 40, startY);
-      startY += 13;
+      const wrapped = doc.splitTextToSize(line, usableWidth);
+      doc.text(wrapped, marginX, cursorY);
+      cursorY += wrapped.length * 12;
     });
-    startY += 6;
+    cursorY += 4;
   }
 
-  const columnStyles: Record<number, { halign: 'right' }> = {};
-  (options.rightAlignColumnIndices || []).forEach(idx => {
-    columnStyles[idx] = { halign: 'right' };
-  });
+  // Divider line under header
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.75);
+  doc.line(marginX, cursorY, pageWidth - marginX, cursorY);
+  cursorY += 12;
 
-  // Render Table
-  autoTable(doc, {
-    head: [options.head],
-    body: options.body,
-    startY: startY,
-    theme: 'grid',
-    styles: {
-      fontSize: 8.5,
-      cellPadding: 4.5,
-      font: 'helvetica',
-      textColor: [30, 41, 59]
-    },
-    headStyles: {
-      fillColor: [24, 95, 165], // #185FA5
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      halign: 'left'
-    },
-    columnStyles,
-    alternateRowStyles: {
-      fillColor: [248, 250, 252]
-    },
-    margin: { left: 40, right: 40, bottom: 40 }
-  });
+  // Optional KPI Summary Cards
+  if (options.kpiCards && options.kpiCards.length > 0) {
+    const cards = options.kpiCards;
+    const gap = 8;
+    const cols = Math.min(4, cards.length);
+    const cardW = (usableWidth - gap * (cols - 1)) / cols;
+    const cardH = 44;
+
+    if (cursorY + cardH > pageHeight - 45) {
+      doc.addPage();
+      cursorY = 40;
+    }
+
+    cards.forEach((card, idx) => {
+      const col = idx % cols;
+      const x = marginX + col * (cardW + gap);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.75);
+      doc.roundedRect(x, cursorY, cardW, cardH, 5, 5, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(card.label, x + 9, cursorY + 14);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(card.value, x + 9, cursorY + 31);
+    });
+
+    cursorY += cardH + 14;
+  }
+
+  // Optional High-DPI Charts
+  if (options.charts && options.charts.length > 0) {
+    options.charts.forEach(chart => {
+      const ratio = chart.aspectRatio || (1000 / 300);
+      const innerPad = 10;
+      const imgW = usableWidth - innerPad * 2;
+      const maxImgH = orientation === 'portrait' ? 195 : 225;
+      let imgH = imgW / ratio;
+      let drawW = imgW;
+      if (imgH > maxImgH) {
+        imgH = maxImgH;
+        drawW = imgH * ratio;
+      }
+      const headerBlockH = chart.subtitle ? 28 : 18;
+      const legendBlockH = chart.legend && chart.legend.length > 0 ? 14 : 0;
+      const boxH = headerBlockH + legendBlockH + imgH + innerPad * 2;
+
+      if (cursorY + boxH > pageHeight - 42) {
+        doc.addPage();
+        cursorY = 40;
+      }
+
+      // Card container
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.75);
+      doc.roundedRect(marginX, cursorY, usableWidth, boxH, 6, 6, 'FD');
+
+      let innerY = cursorY + innerPad + 10;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(30, 41, 59);
+      doc.text(chart.title, marginX + innerPad, innerY);
+
+      if (chart.subtitle) {
+        innerY += 11;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(100, 116, 139);
+        doc.text(chart.subtitle, marginX + innerPad, innerY);
+      }
+
+      if (chart.legend && chart.legend.length > 0) {
+        innerY += 12;
+        let lx = marginX + innerPad;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(51, 65, 85);
+        chart.legend.slice(0, 8).forEach(item => {
+          const [r, g, b] = hexToRgbTuple(item.color);
+          const itemW = doc.getTextWidth(item.label) + 18;
+          if (lx + itemW > pageWidth - marginX - innerPad) return;
+          doc.setFillColor(r, g, b);
+          doc.roundedRect(lx, innerY - 6, 7, 7, 1.5, 1.5, 'F');
+          doc.text(item.label, lx + 10, innerY);
+          lx += itemW;
+        });
+      }
+
+      const imgX = marginX + innerPad + (imgW - drawW) / 2;
+      const imgY = cursorY + innerPad + headerBlockH + legendBlockH;
+      doc.addImage(chart.dataUrl, 'PNG', imgX, imgY, drawW, imgH, undefined, 'FAST');
+
+      cursorY += boxH + 12;
+    });
+  }
+
+  // Optional Data Table
+  if (includeTable) {
+    if (options.tableTitle) {
+      if (cursorY + 24 > pageHeight - 45) {
+        doc.addPage();
+        cursorY = 40;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(30, 41, 59);
+      doc.text(options.tableTitle, marginX, cursorY + 4);
+      cursorY += 12;
+    }
+
+    const columnStyles: Record<number, { halign: 'right' }> = {};
+    (options.rightAlignColumnIndices || []).forEach(idx => {
+      columnStyles[idx] = { halign: 'right' };
+    });
+
+    autoTable(doc, {
+      head: [options.head],
+      body: options.body,
+      startY: cursorY,
+      theme: 'grid',
+      styles: {
+        fontSize: 8.5,
+        cellPadding: 4.5,
+        font: 'helvetica',
+        textColor: [30, 41, 59]
+      },
+      headStyles: {
+        fillColor: [24, 95, 165], // #185FA5
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'left'
+      },
+      columnStyles,
+      alternateRowStyles: {
+        fillColor: [248, 250, 252]
+      },
+      margin: { left: marginX, right: marginX, bottom: 40 }
+    });
+  }
 
   // Footer on Every Page (Standard Requirement)
   const pageCount = (doc as any).internal.getNumberOfPages();
@@ -286,9 +635,9 @@ export function exportToPdf(options: PdfExportOptions): void {
     doc.setPage(i);
     doc.setFontSize(8);
     doc.setTextColor(148, 163, 184); // slate-400
-    doc.text(dicetakText, 40, pageHeight - 20, { align: 'left' });
+    doc.text(dicetakText, marginX, pageHeight - 20, { align: 'left' });
     doc.text(PDF_FOOTER_TEXT, pageWidth / 2, pageHeight - 20, { align: 'center' });
-    doc.text(`Hal. ${i} / ${pageCount}`, pageWidth - 40, pageHeight - 20, { align: 'right' });
+    doc.text(`Hal. ${i} / ${pageCount}`, pageWidth - marginX, pageHeight - 20, { align: 'right' });
   }
 
   const cleanFileName = (options.fileName || `${APP_NAME} - ${options.title}`)
