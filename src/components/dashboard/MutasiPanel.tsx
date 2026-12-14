@@ -28,6 +28,7 @@ import { GasService } from '../../services/gasService';
 import { SktSkmSettingsModal } from '../modals/SktSkmSettingsModal';
 import { KelolaJenisMutasiModal } from '../modals/KelolaJenisMutasiModal';
 import { MutasiDatePicker, DateFilterMode } from './MutasiDatePicker';
+import { SearchableSelect } from '../common/SearchableSelect';
 import { 
   parseDateIndo, 
   getTanggalKey, 
@@ -1106,27 +1107,23 @@ export const MutasiPanel: React.FC<MutasiPanelProps> = React.memo(({
             </select>
           </div>
 
-          {/* Kode Filter */}
+          {/* Kode Filter (Searchable Combobox) */}
           <div>
             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-0.5">
               Kode / Grade
             </label>
-            <select
+            <SearchableSelect
               value={filterKode}
-              onChange={e => setFilterKode(e.target.value)}
-              className="w-full text-xs bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-blue-500"
-            >
-              <option value="all">Semua Kode / Grade</option>
-              {kodeOptions.map(group => (
-                <optgroup key={group.komoditas} label={group.komoditas}>
-                  {group.kodes.map(kode => (
-                    <option key={kode} value={kode}>
-                      {kode}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+              onChange={setFilterKode}
+              allLabel="Semua Kode / Grade"
+              placeholder="Ketik nama kode / grade..."
+              ariaLabel="Filter Kode atau Grade"
+              groups={kodeOptions.map(group => ({
+                label: group.komoditas,
+                options: group.kodes
+              }))}
+              className="w-full"
+            />
           </div>
 
           {/* Jenis Mutasi Filter */}

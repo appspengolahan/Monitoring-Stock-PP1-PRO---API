@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { BSPPTelemetryWidget } from './BSPPTelemetryWidget';
 import { BSPPClimateAnalysis } from './BSPPClimateAnalysis';
+import { SearchableSelect } from '../common/SearchableSelect';
 
 interface BSPPPanelProps {
   bsppList: BSPPData[];
@@ -665,21 +666,19 @@ export const BSPPPanel: React.FC<BSPPPanelProps> = ({ bsppList }) => {
             </select>
           </div>
 
-          {/* Jenis Selector */}
+          {/* Jenis Selector (Searchable Combobox) */}
           <div className="flex items-center gap-1.5">
             <span className="font-semibold text-slate-600 whitespace-nowrap text-[11px]">Jenis:</span>
-            <select
+            <SearchableSelect
               value={filterJenis}
-              onChange={e => setFilterJenis(e.target.value)}
-              className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 font-medium text-slate-800 shadow-2xs focus:ring-1 focus:ring-blue-500 focus:outline-hidden max-w-[180px] truncate"
-            >
-              <option value="all">Semua jenis</option>
-              {currentData.jenisList.map(j => (
-                <option key={j} value={j}>
-                  {j}
-                </option>
-              ))}
-            </select>
+              onChange={setFilterJenis}
+              allLabel="Semua jenis"
+              placeholder="Ketik nama jenis / varian..."
+              ariaLabel="Filter Jenis BSPP"
+              options={currentData.jenisList}
+              className="w-[185px] sm:w-[210px]"
+              dropdownMinWidth={260}
+            />
           </div>
 
           {/* Grafik Selector (Per Bulan / Per Entri) */}

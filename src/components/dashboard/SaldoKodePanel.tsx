@@ -22,6 +22,7 @@ import { exportToPdf, PdfOrientation, PdfPaperSize } from '../../services/pdfExp
 import { SktSkmSettingsModal } from '../modals/SktSkmSettingsModal';
 import { formatTanggalIndo, getTodayKey, getTanggalKey } from '../../utils/dateUtils';
 import { KalkulatorEstimasiStock } from './KalkulatorEstimasiStock';
+import { SearchableSelect } from '../common/SearchableSelect';
 
 interface SaldoKodePanelProps {
   data: KomoditasData[];
@@ -457,27 +458,23 @@ export const SaldoKodePanel: React.FC<SaldoKodePanelProps> = ({
             </select>
           </div>
 
-          {/* Grade / Kode */}
+          {/* Grade / Kode (Searchable Combobox) */}
           <div>
             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-0.5">
               Grade / Kode
             </label>
-            <select
+            <SearchableSelect
               value={filterGrade}
-              onChange={e => setFilterGrade(e.target.value)}
-              className="w-full text-xs bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-blue-500"
-            >
-              <option value="all">Semua Grade</option>
-              {gradeOptions.map(group => (
-                <optgroup key={group.komoditas} label={group.komoditas}>
-                  {group.kodes.map(kode => (
-                    <option key={kode} value={kode}>
-                      {kode}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+              onChange={setFilterGrade}
+              allLabel="Semua Grade"
+              placeholder="Ketik nama grade / kode..."
+              ariaLabel="Filter Grade atau Kode"
+              groups={gradeOptions.map(group => ({
+                label: group.komoditas,
+                options: group.kodes
+              }))}
+              className="w-full"
+            />
           </div>
 
           {/* Search */}
